@@ -118,18 +118,18 @@ Nuono 表情包制作插件，对接 [meme-generator-rs](https://github.com/Meme
 
 在 Nuono 仓库根目录执行：
 
-    cargo plugin doctor plugins/memes
-    cargo plugin check plugins/memes
-    cargo plugin test plugins/memes
+    cargo plugin doctor plugins/nuono-plugin-memes-api
+    cargo plugin check plugins/nuono-plugin-memes-api
+    cargo plugin test plugins/nuono-plugin-memes-api
 
 默认测试使用本地 mock 服务，不访问外网。需要真实服务时：
 
-    cargo test --manifest-path plugins/memes/Cargo.toml live_service_lists_and_generates -- --ignored
+    cargo test --manifest-path plugins/nuono-plugin-memes-api/Cargo.toml live_service_lists_and_generates -- --ignored
 
 自动安装启动流程可以用已下载的二进制验证：
 
     $env:MEME_GENERATOR_BINARY="path/to/meme.exe"
-    cargo test --manifest-path plugins/memes/Cargo.toml live_auto_install_starts_and_stops_binary -- --ignored
+    cargo test --manifest-path plugins/nuono-plugin-memes-api/Cargo.toml live_auto_install_starts_and_stops_binary -- --ignored
 
 ## 安全
 
