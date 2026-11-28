@@ -1,0 +1,409 @@
+//! 表情参数与快捷指令解析。
+//!
+//! 普通关键词后面可以跟模板声明的 options，例如 --expression happy；
+//! shortcut 则是一个预先绑定模板、文字和 options 的正则/字面量入口。
+
+use std::collections::HashMap;
+
+use nuono_plugin::serde_json::{Map, Value};
+use regex::{Captures, RegexBuilder};
+
+use crate::api::{MemeInfo, MemeOption, MemeShortcut};
+
+#[derive(Debug, Clone)]
+pub struct ParsedMemeArgs {
+    pub texts: Vec<String>,
+    pub options: Value,
+}
+
+pub struct ResolvedMeme<'a> {
+    pub info: &'a MemeInfo,
+    pub texts: Vec<String>,
+    pub options: Value,
+}
+
+struct ShortcutHit<'a> {
+    info: &'a MemeInfo,
+    shortcut: &'a MemeShortcut,
+    captures: HashMap<String, String>,
+    rest: String,
+}
+
+struct OptionSpec<'a> {
+    option: &'a MemeOption,
+    short: Vec<String>,
+    long: Vec<String>,
+}
+
+/// 先按 shortcut 匹配，再按 key/关键词匹配。
+pub fn resolve<'a>(infos: &'a [MemeInfo], raw: &str) -> Result<Option<ResolvedMeme<'a>>, String> {
+    if let Some(hit) = find_shortcut(infos, raw) {
+        let parsed = parse_for_info(hit.info, &hit.rest)?;
+        let mut texts = hit
+            .shortcut
+            .texts
+            .iter()
+            .map(|text| format_template(text, &hit.captures))
+            .collect::<Vec<_>>();
+        texts.extend(parsed.texts);
+
+        let mut options = match hit.shortcut.options.as_object() {
+            Some(options) => options.clone(),
+            None => Map::new(),
+        };
+        for (name, value) in options.iter_mut() {
+            if let Value::String(value) = value {
+                *value = format_template(value, &hit.captures);
+            }
+            let _ = name;
+        }
+        if let Some(explicit) = parsed.options.as_object() {
+            for (name, value) in explicit {
+                options.insert(name.clone(), value.clone());
+            }
+        }
+        return Ok(Some(ResolvedMeme {
+            info: hit.info,
+            texts,
+            options: Value::Object(options),
+        }));
+    }
+
+    let (query, rest) = split_query(raw);
+    let Some(info) = find_meme(infos, query) else {
+        return Ok(None);
+    };
+    let parsed = parse_for_info(info, rest)?;
+    Ok(Some(ResolvedMeme {
+        info,
+        texts: parsed.texts,
+        options: parsed.options,
+    }))
+}
+
+/// 解析指定模板的文字和 options，不处理 shortcut。
+pub fn parse_for_info(info: &MemeInfo, raw: &str) -> Result<ParsedMemeArgs, String> {
+    let specs = option_specs(info);
+    let tokens = raw.split_whitespace().collect::<Vec<_>>();
+    let mut texts = Vec::new();
+    let mut options = Map::new();
+    let mut index = 0;
+
+    while index < tokens.len() {
+        let token = tokens[index];
+        if token == "--" {
+            texts.extend(tokens[index + 1..].iter().map(|value| (*value).to_string()));
+            break;
+        }
+
+        if let Some((is_long, flag, inline)) = parse_flag(token) {
+            let Some(spec) = find_spec(&specs, is_long, flag) else {
+                if is_long {
+                    return Err(format!("未知选项 --{flag}"));
+                }
+                texts.push(token.to_string());
+                index += 1;
+                continue;
+            };
+
+            if spec.option.is_boolean() {
+                let value = if let Some(inline) = inline {
+                    match inline {
+                        "true" | "1" | "yes" | "on" => true,
+                        "false" | "0" | "no" | "off" => false,
+                        _ => return Err(format!("选项 {} 需要布尔值", spec.option.name())),
+                    }
+                } else {
+                    !matches!(spec.option.default_value(), Some(Value::Bool(true)))
+                };
+                options.insert(spec.option.name().to_string(), Value::Bool(value));
+            } else {
+                let value = if let Some(inline) = inline {
+                    inline.to_string()
+                } else {
+                    index += 1;
+                    tokens
+                        .get(index)
+                        .ok_or_else(|| format!("选项 {} 缺少值", spec.option.name()))?
+                        .to_string()
+                };
+                let value = spec.option.parse_value(&value)?;
+                options.insert(spec.option.name().to_string(), value);
+            }
+        } else {
+            texts.push(token.to_string());
+        }
+        index += 1;
+    }
+
+    let text = texts.join(" ");
+    let texts = if text.trim().is_empty() {
+        Vec::new()
+    } else {
+        text.split(['|', '｜'])
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToOwned::to_owned)
+            .collect()
+    };
+    Ok(ParsedMemeArgs {
+        texts,
+        options: Value::Object(options),
+    })
+}
+
+pub fn find_meme<'a>(infos: &'a [MemeInfo], query: &str) -> Option<&'a MemeInfo> {
+    let query = query.trim();
+    if query.is_empty() {
+        return None;
+    }
+    infos
+        .iter()
+        .find(|info| info.key.eq_ignore_ascii_case(query))
+        .or_else(|| {
+            infos.iter().find(|info| {
+                info.keywords
+                    .iter()
+                    .any(|keyword| keyword.eq_ignore_ascii_case(query))
+            })
+        })
+        .or_else(|| {
+            infos.iter().find(|info| {
+                info.shortcuts.iter().any(|shortcut| {
+                    shortcut.pattern.eq_ignore_ascii_case(query)
+                        || shortcut
+                            .humanized
+                            .as_deref()
+                            .is_some_and(|humanized| humanized.eq_ignore_ascii_case(query))
+                })
+            })
+        })
+}
+
+fn find_shortcut<'a>(infos: &'a [MemeInfo], raw: &str) -> Option<ShortcutHit<'a>> {
+    let mut best: Option<(usize, ShortcutHit<'a>)> = None;
+    for info in infos {
+        for shortcut in &info.shortcuts {
+            if shortcut.pattern.is_empty() {
+                continue;
+            }
+            let pattern = format!(r"^(?:{})(?:\s+|$)", shortcut.pattern);
+            let Ok(regex) = RegexBuilder::new(&pattern).case_insensitive(true).build() else {
+                continue;
+            };
+            let Some(captures) = regex.captures(raw) else {
+                continue;
+            };
+            let Some(full) = captures.get(0) else {
+                continue;
+            };
+            if full.end() == 0 {
+                continue;
+            }
+            if best
+                .as_ref()
+                .is_some_and(|(length, _)| *length >= full.end())
+            {
+                continue;
+            }
+            let captures = capture_map(&regex, &captures);
+            best = Some((
+                full.end(),
+                ShortcutHit {
+                    info,
+                    shortcut,
+                    captures,
+                    rest: raw[full.end()..].trim_start().to_string(),
+                },
+            ));
+        }
+    }
+    best.map(|(_, hit)| hit)
+}
+
+fn capture_map(regex: &regex::Regex, captures: &Captures<'_>) -> HashMap<String, String> {
+    regex
+        .capture_names()
+        .flatten()
+        .filter_map(|name| {
+            captures
+                .name(name)
+                .map(|value| (name.to_string(), value.as_str().to_string()))
+        })
+        .collect()
+}
+
+fn option_specs(info: &MemeInfo) -> Vec<OptionSpec<'_>> {
+    info.params
+        .options
+        .iter()
+        .map(|option| {
+            let flags = option.parser_flags();
+            let mut short = flags.short_aliases.clone();
+            let mut long = flags.long_aliases.clone();
+            if flags.short
+                && let Some(first) = option.name().chars().next()
+            {
+                short.push(first.to_string());
+            }
+            if flags.long {
+                long.push(option.name().to_string());
+            }
+            if short.is_empty() && long.is_empty() {
+                long.push(option.name().to_string());
+            }
+            short.sort();
+            short.dedup();
+            long.sort();
+            long.dedup();
+            OptionSpec {
+                option,
+                short,
+                long,
+            }
+        })
+        .collect()
+}
+
+fn find_spec<'a, 'b>(
+    specs: &'a [OptionSpec<'b>],
+    is_long: bool,
+    flag: &str,
+) -> Option<&'a OptionSpec<'b>> {
+    specs.iter().find(|spec| {
+        if is_long {
+            spec.long.iter().any(|name| name == flag)
+        } else {
+            spec.short.iter().any(|name| name == flag)
+        }
+    })
+}
+
+fn parse_flag(token: &str) -> Option<(bool, &str, Option<&str>)> {
+    if let Some(rest) = token.strip_prefix("--") {
+        if rest.is_empty() {
+            return None;
+        }
+        let (flag, value) = match rest.split_once('=') {
+            Some((flag, value)) => (flag, Some(value)),
+            None => (rest, None),
+        };
+        return Some((true, flag, value));
+    }
+    let rest = token.strip_prefix('-')?;
+    if rest.is_empty() || rest.starts_with('-') {
+        return None;
+    }
+    let (flag, value) = match rest.split_once('=') {
+        Some((flag, value)) => (flag, Some(value)),
+        None => (rest, None),
+    };
+    Some((false, flag, value))
+}
+
+fn split_query(input: &str) -> (&str, &str) {
+    let input = input.trim();
+    match input.find(|character: char| character.is_whitespace()) {
+        Some(index) => (&input[..index], input[index..].trim_start()),
+        None => (input, ""),
+    }
+}
+
+fn format_template(template: &str, captures: &HashMap<String, String>) -> String {
+    let mut output = template.to_string();
+    for (name, value) in captures {
+        output = output.replace(&format!("{{{name}}}"), value);
+    }
+    output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nuono_plugin::serde_json::json;
+
+    fn info() -> MemeInfo {
+        nuono_plugin::serde_json::from_value(json!({
+            "key": "test",
+            "params": {
+                "min_images": 0,
+                "max_images": 0,
+                "min_texts": 0,
+                "max_texts": 3,
+                "default_texts": [],
+                "options": [
+                    {
+                        "type": "string",
+                        "name": "expression",
+                        "default": "normal",
+                        "choices": ["normal", "happy"],
+                        "parser_flags": {"short": true, "long": true}
+                    },
+                    {
+                        "type": "boolean",
+                        "name": "circle",
+                        "default": false,
+                        "parser_flags": {"long": true}
+                    }
+                ]
+            },
+            "keywords": ["测试"],
+            "shortcuts": [
+                {
+                    "pattern": "爱丽丝说",
+                    "texts": [],
+                    "names": [],
+                    "options": {"expression": "happy"}
+                },
+                {
+                    "pattern": "低情商[\\s:：]*(?P<low>\\S+)\\s*高情商[\\s:：]*(?P<high>\\S+)",
+                    "texts": ["{low}", "{high}"],
+                    "options": {}
+                }
+            ]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn parses_options_and_text() {
+        let parsed = parse_for_info(&info(), "--expression happy --circle 你好 | 世界").unwrap();
+        assert_eq!(parsed.texts, vec!["你好", "世界"]);
+        assert_eq!(parsed.options["expression"], "happy");
+        assert_eq!(parsed.options["circle"], true);
+
+        let parsed = parse_for_info(&info(), "-e normal --circle=false 文本").unwrap();
+        assert_eq!(parsed.options["expression"], "normal");
+        assert_eq!(parsed.options["circle"], false);
+        assert_eq!(parsed.texts, vec!["文本"]);
+    }
+
+    #[test]
+    fn rejects_bad_option_values() {
+        assert!(parse_for_info(&info(), "--expression angry").is_err());
+        assert!(parse_for_info(&info(), "--expression").is_err());
+        assert!(parse_for_info(&info(), "--missing value").is_err());
+    }
+
+    #[test]
+    fn matches_literal_and_regex_shortcuts() {
+        let infos = vec![info()];
+        let resolved = resolve(&infos, "爱丽丝说 你好").unwrap().unwrap();
+        assert_eq!(resolved.info.key, "test");
+        assert_eq!(resolved.texts, vec!["你好"]);
+        assert_eq!(resolved.options["expression"], "happy");
+
+        let resolved = resolve(&infos, "低情商 我饿了 高情商 我也饿了")
+            .unwrap()
+            .unwrap();
+        assert_eq!(resolved.texts, vec!["我饿了", "我也饿了"]);
+    }
+
+    #[test]
+    fn keyword_lookup_still_works() {
+        let infos = vec![info()];
+        let resolved = resolve(&infos, "测试 一段|二段").unwrap().unwrap();
+        assert_eq!(resolved.texts, vec!["一段", "二段"]);
+        assert!(resolved.options.as_object().unwrap().is_empty());
+    }
+}

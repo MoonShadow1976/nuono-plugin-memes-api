@@ -1,0 +1,2124 @@
+//! 表情包制作插件（API 版）。
+//!
+//! 对接 MemeCrafters/meme-generator-rs 的 HTTP API，直接使用服务端已有模板，
+//! 不再把表情素材和渲染器打包进插件。参考了 nonebot-plugin-memes-api 的
+//! 列表、关键词、图片上传和生成流程，但按 Nuono 的命令与配置模型重写。
+
+mod api;
+mod args;
+mod config;
+mod generator;
+mod inputs;
+#[cfg(test)]
+mod test_support;
+
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use std::sync::{Arc, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use nuono_plugin::domain::IdentityRef;
+use nuono_plugin::prelude::*;
+use nuono_plugin::tracing;
+
+use api::{ApiError, ImageInput, MemeApi, MemeInfo, build_http};
+use config::Config;
+use generator::GeneratorManager;
+
+const HELP: &str = "表情包制作（meme-generator API）
+用法：<前缀><关键词> [选项] [文字1|文字2]
+前缀由插件设置 command_prefix 决定，默认为空；设置“表情”后可直接发送 表情爱丽丝说 你好。
+选项示例：--expression happy、--circle、--circle=false
+快捷指令可直接使用，例如：爱丽丝说 你好、一直一直
+图片表情：把图片和指令放在同一条消息里发送。
+支持 @用户、自己、回复图片取图；图片不足会自动用发送者头像补位。
+发送「表情列表」查看关键词；「表情搜索 <词>」查找；「表情详情 <关键词>」查看选项和快捷指令。
+图片操作：发送「图片操作」查看翻转、缩放、裁剪、拼接和 GIF 编辑。";
+
+const RESERVED_COMMANDS: &[&str] = &[
+    "表情列表",
+    "表情包列表",
+    "meme列表",
+    "表情帮助",
+    "表情详情",
+    "meme详情",
+    "表情说明",
+    "表情搜索",
+    "meme搜索",
+    "搜索表情",
+    "随机表情",
+    "随机meme",
+    "随机表情包",
+    "表情更新",
+    "刷新表情",
+    "meme更新",
+    "图片操作",
+    "图片工具",
+    "水平翻转",
+    "左翻",
+    "右翻",
+    "竖直翻转",
+    "上翻",
+    "下翻",
+    "旋转",
+    "缩放",
+    "裁剪",
+    "灰度图",
+    "黑白",
+    "反相",
+    "反色",
+    "横向拼接",
+    "纵向拼接",
+    "gif分解",
+    "gif合成",
+    "gif倒放",
+    "倒放",
+    "gif变速",
+];
+
+#[derive(Default)]
+struct MemesState {
+    runtime: PluginRuntime,
+    infos: RwLock<Option<Arc<Vec<MemeInfo>>>>,
+    generator: GeneratorManager,
+}
+
+#[derive(Default)]
+struct Memes {
+    state: Arc<MemesState>,
+}
+
+async fn handle_make(
+    bot: &Bot,
+    event: &Event<'_>,
+    args: &str,
+    state: &MemesState,
+    context: &PluginContext,
+    config: &Config,
+    report_errors: bool,
+) -> Result<PluginResponse> {
+    let args = args.trim();
+    if args.is_empty() {
+        return Ok(PluginResponse::Continue);
+    }
+
+    let infos = match load_infos(state, context, config).await {
+        Ok(infos) => infos,
+        Err(error) => {
+            tracing::warn!(error = %error, "读取表情列表失败");
+            if report_errors {
+                return Ok(event.reply_text(error.user_message(&config.api_url)));
+            }
+            return Ok(PluginResponse::Continue);
+        }
+    };
+
+    let resolved = match args::resolve(infos.as_slice(), args) {
+        Ok(Some(resolved)) => resolved,
+        Ok(None) => return Ok(PluginResponse::Continue),
+        Err(message) => return Ok(event.reply_text(message)),
+    };
+    let info = resolved.info.clone();
+    let mut texts = resolved.texts;
+    let avatars = avatars_for_texts(event, &mut texts);
+    let mut sources = inputs::current_image_sources(event);
+    match inputs::reply_image_sources(bot, event).await {
+        Ok(reply_sources) => sources.extend(reply_sources),
+        Err(message) => return Ok(event.reply_text(message)),
+    }
+    match prepare_meme(
+        bot,
+        event,
+        context,
+        config,
+        &info,
+        MemeInput {
+            texts,
+            sources,
+            avatars,
+            options: resolved.options,
+        },
+    )
+    .await?
+    {
+        MemeOutcome::Image(bytes) => {
+            Ok(event.reply_image(format!("base64://{}", STANDARD.encode(bytes))))
+        }
+        MemeOutcome::Text(message) => Ok(event.reply_text(message)),
+    }
+}
+
+#[nuono_command(
+    pattern = "表情列表",
+    aliases = ["表情包列表", "meme列表", "表情帮助"],
+    description = "列出 meme-generator 服务上的表情关键词",
+    usage = "表情列表"
+)]
+async fn list_templates(
+    bot: &Bot,
+    _event: &Event<'_>,
+    _data: MatchData,
+    state: &MemesState,
+) -> Result<()> {
+    let Some((context, config)) = ready(bot, state).await? else {
+        return Ok(());
+    };
+    let infos = match load_infos(state, &context, &config).await {
+        Ok(infos) => infos,
+        Err(error) => {
+            reply_api_error(bot, &config, &error).await?;
+            return Ok(());
+        }
+    };
+
+    let mut keywords = infos.iter().map(first_keyword).collect::<Vec<_>>();
+    keywords.sort();
+    keywords.dedup();
+    if keywords.is_empty() {
+        bot.send("表情生成服务返回 0 个表情，请检查 meme-generator-rs 的表情资源。")
+            .await?;
+        return Ok(());
+    }
+
+    let total = infos.len();
+    let keyword_count = keywords.len();
+    let limit = config.list_limit();
+    let shown = keywords
+        .iter()
+        .take(limit)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("、");
+    let tail = if keyword_count > limit {
+        format!("\n……仅显示前 {limit} 个关键词，发送「表情搜索 <关键词>」查找。")
+    } else {
+        String::new()
+    };
+    let text = format!(
+        "服务端共 {total} 个表情，关键词：\n{shown}{tail}\n\n用法：表情 <关键词> [文字1|文字2]\n图片表情：把图片和指令放在同一条消息。\n表情详情 <关键词> 查看参数；表情更新 刷新列表。"
+    );
+    bot.send(text).await?;
+    Ok(())
+}
+
+#[nuono_command(
+    pattern = "表情详情",
+    aliases = ["meme详情", "表情说明"],
+    description = "查看某个表情的参数和默认文字",
+    usage = "表情详情 <关键词>"
+)]
+async fn template_detail(
+    bot: &Bot,
+    _event: &Event<'_>,
+    data: MatchData,
+    state: &MemesState,
+) -> Result<()> {
+    let query = data.args.trim();
+    if query.is_empty() {
+        bot.send("用法：表情详情 <关键词>").await?;
+        return Ok(());
+    }
+
+    let Some((context, config)) = ready(bot, state).await? else {
+        return Ok(());
+    };
+    let infos = match load_infos(state, &context, &config).await {
+        Ok(infos) => infos,
+        Err(error) => {
+            reply_api_error(bot, &config, &error).await?;
+            return Ok(());
+        }
+    };
+    let Some(info) = args::find_meme(infos.as_slice(), query) else {
+        bot.send(format!(
+            "没找到表情「{query}」。发送「表情搜索 {query}」查找。"
+        ))
+        .await?;
+        return Ok(());
+    };
+
+    let keywords = info.keywords.join("、");
+    let tags = if info.tags.is_empty() {
+        "无".to_string()
+    } else {
+        info.tags.join("、")
+    };
+    let defaults = if info.params.default_texts.is_empty() {
+        "无".to_string()
+    } else {
+        info.params.default_texts.join("|")
+    };
+    let options = if info.params.options.is_empty() {
+        "无".to_string()
+    } else {
+        info.params
+            .options
+            .iter()
+            .map(describe_option)
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let shortcuts = if info.shortcuts.is_empty() {
+        "无".to_string()
+    } else {
+        info.shortcuts
+            .iter()
+            .map(|shortcut| {
+                shortcut
+                    .humanized
+                    .clone()
+                    .unwrap_or_else(|| shortcut.pattern.clone())
+            })
+            .collect::<Vec<_>>()
+            .join("、")
+    };
+    let text = format!(
+        "{}（{}）
+关键词：{}
+标签：{}
+图片：{}
+文字：{}
+默认文字：{}
+选项：
+{}
+快捷：
+{}
+
+用法：表情 {} [选项] 文字1|文字2",
+        first_keyword(info),
+        info.key,
+        keywords,
+        tags,
+        count_range(info.params.min_images, info.params.max_images, "张"),
+        count_range(info.params.min_texts, info.params.max_texts, "段"),
+        defaults,
+        options,
+        shortcuts,
+        first_keyword(info),
+    );
+    bot.send(text).await?;
+    Ok(())
+}
+
+fn describe_option(option: &api::MemeOption) -> String {
+    let flags = option.parser_flags();
+    let short = flags.short_aliases.first().cloned().or_else(|| {
+        flags
+            .short
+            .then(|| option.name().chars().next().map(|ch| ch.to_string()))
+            .flatten()
+    });
+    let flag = if flags.long {
+        format!("--{}", option.name())
+    } else if let Some(short) = short {
+        format!("-{short}")
+    } else {
+        format!("--{}", option.name())
+    };
+    let kind = if option.is_boolean() { "" } else { " <值>" };
+    let default = option
+        .display_default()
+        .map(|value| format!("，默认 {value}"))
+        .unwrap_or_default();
+    let description = option
+        .description()
+        .map(|description| format!("：{description}"))
+        .unwrap_or_default();
+    format!("{flag}{kind}{default}{description}")
+}
+
+#[nuono_command(
+    pattern = "表情搜索",
+    aliases = ["meme搜索", "搜索表情"],
+    description = "在 meme-generator 中搜索表情",
+    usage = "表情搜索 <关键词>"
+)]
+async fn search_memes(
+    bot: &Bot,
+    _event: &Event<'_>,
+    data: MatchData,
+    state: &MemesState,
+) -> Result<()> {
+    let query = data.args.trim();
+    if query.is_empty() {
+        bot.send("用法：表情搜索 <关键词>").await?;
+        return Ok(());
+    }
+
+    let Some((context, config)) = ready(bot, state).await? else {
+        return Ok(());
+    };
+    let infos = match load_infos(state, &context, &config).await {
+        Ok(infos) => infos,
+        Err(error) => {
+            reply_api_error(bot, &config, &error).await?;
+            return Ok(());
+        }
+    };
+    let api = match build_api(&context, &config) {
+        Ok(api) => api,
+        Err(error) => {
+            reply_api_error(bot, &config, &error).await?;
+            return Ok(());
+        }
+    };
+    let keys = match api.search(query, true).await {
+        Ok(keys) => keys,
+        Err(error) => {
+            reply_api_error(bot, &config, &error).await?;
+            return Ok(());
+        }
+    };
+
+    let mut found = Vec::new();
+    for key in keys {
+        if let Some(info) = infos.iter().find(|info| info.key == key) {
+            found.push(info);
+        }
+        if found.len() >= 40 {
+            break;
+        }
+    }
+    if found.is_empty() {
+        bot.send(format!("没有找到与「{query}」相关的表情。"))
+            .await?;
+        return Ok(());
+    }
+
+    let mut text = format!(
+        "找到 {} 个相关表情：
+",
+        found.len()
+    );
+    for (index, info) in found.iter().enumerate() {
+        text.push_str(&format!(
+            "{}. {}（{}）
+",
+            index + 1,
+            first_keyword(info),
+            info.key
+        ));
+    }
+    text.push_str(
+        "
+发送「表情 <关键词>」制作。",
+    );
+    bot.send(text).await?;
+    Ok(())
+}
+
+#[nuono_command(
+    pattern = "随机表情",
+    aliases = ["随机meme", "随机表情包"],
+    description = "按当前图片和文字数量随机挑选表情",
+    usage = "随机表情 [文字1|文字2]"
+)]
+async fn random_meme(
+    bot: &Bot,
+    event: &Event<'_>,
+    data: MatchData,
+    state: &MemesState,
+) -> Result<()> {
+    let Some((context, config)) = ready(bot, state).await? else {
+        return Ok(());
+    };
+    let infos = match load_infos(state, &context, &config).await {
+        Ok(infos) => infos,
+        Err(error) => {
+            reply_api_error(bot, &config, &error).await?;
+            return Ok(());
+        }
+    };
+
+    let raw = data.args.trim();
+    let mut sources = inputs::current_image_sources(event);
+    match inputs::reply_image_sources(bot, event).await {
+        Ok(reply_sources) => sources.extend(reply_sources),
+        Err(message) => {
+            bot.send(message).await?;
+            return Ok(());
+        }
+    }
+
+    let mut candidates = Vec::new();
+    for info in infos.iter() {
+        let Ok(parsed) = args::parse_for_info(info, raw) else {
+            continue;
+        };
+        let mut texts = parsed.texts;
+        let avatars = avatars_for_texts(event, &mut texts);
+        let text_count = if texts.is_empty() && !info.params.default_texts.is_empty() {
+            info.params.default_texts.len()
+        } else {
+            texts.len().min(info.params.max_texts)
+        };
+        let image_count = (sources.len() + avatars.len()).min(info.params.max_images);
+        if text_count >= info.params.min_texts
+            && text_count <= info.params.max_texts
+            && image_count >= info.params.min_images
+            && image_count <= info.params.max_images
+        {
+            candidates.push((info.clone(), texts, avatars, parsed.options));
+        }
+    }
+    if candidates.is_empty() {
+        bot.send(format!(
+            "没有符合当前图片/文字数量的表情（图片 {} 张，文字 {} 段）。",
+            sources.len(),
+            split_texts(raw).len()
+        ))
+        .await?;
+        return Ok(());
+    }
+
+    let (info, texts, avatars, options) = candidates.remove(random_index(candidates.len()));
+    match prepare_meme(
+        bot,
+        event,
+        &context,
+        &config,
+        &info,
+        MemeInput {
+            texts,
+            sources,
+            avatars,
+            options,
+        },
+    )
+    .await?
+    {
+        MemeOutcome::Image(bytes) => bot.send_image(bytes).await?,
+        MemeOutcome::Text(message) => bot.send(message).await?,
+    }
+    Ok(())
+}
+
+#[nuono_command(
+    pattern = "表情更新",
+    aliases = ["刷新表情", "meme更新"],
+    description = "刷新 meme-generator 的表情列表",
+    usage = "表情更新"
+)]
+async fn refresh_memes(
+    bot: &Bot,
+    _event: &Event<'_>,
+    _data: MatchData,
+    state: &MemesState,
+) -> Result<()> {
+    let Some((context, config)) = ready(bot, state).await? else {
+        return Ok(());
+    };
+    let api = match build_api(&context, &config) {
+        Ok(api) => api,
+        Err(error) => {
+            reply_api_error(bot, &config, &error).await?;
+            return Ok(());
+        }
+    };
+    let infos = match api.infos().await {
+        Ok(infos) => infos,
+        Err(error) => {
+            reply_api_error(bot, &config, &error).await?;
+            return Ok(());
+        }
+    };
+    let version = match api.version().await {
+        Ok(version) => Some(version),
+        Err(error) => {
+            tracing::warn!(error = %error, "meme generator version request failed");
+            None
+        }
+    };
+    let count = infos.len();
+    *lock_write(&state.infos) = Some(Arc::new(infos));
+    let text = match version {
+        Some(version) => format!("表情已更新：{count} 个，服务版本 {version}"),
+        None => format!("表情已更新：{count} 个"),
+    };
+    bot.send(text).await?;
+    Ok(())
+}
+
+#[nuono_command(
+    pattern = "图片操作",
+    aliases = ["图片工具"],
+    description = "查看简单图片操作与 GIF 编辑命令",
+    usage = "图片操作"
+)]
+async fn image_help(
+    bot: &Bot,
+    _event: &Event<'_>,
+    _data: MatchData,
+    _state: &MemesState,
+) -> Result<()> {
+    bot.send(
+        "简单图片操作（图片和指令放同一条消息）：\n\
+1. 水平翻转/左翻/右翻\n\
+2. 竖直翻转/上翻/下翻\n\
+3. 旋转 [角度]\n\
+4. 缩放 100x100、100x、50%\n\
+5. 裁剪 100x100、2:1、0,0,100,100\n\
+6. 灰度图/黑白\n\
+7. 反相/反色\n\
+8. 横向拼接 / 纵向拼接（至少两张）\n\
+9. gif分解 / gif合成 [帧间隔] / gif倒放 / gif变速 0.5x",
+    )
+    .await?;
+    Ok(())
+}
+
+#[nuono_command(pattern = "水平翻转", aliases = ["左翻", "右翻"], description = "水平翻转图片", usage = "水平翻转")]
+async fn flip_horizontal(
+    bot: &Bot,
+    event: &Event<'_>,
+    _data: MatchData,
+    state: &MemesState,
+) -> Result<()> {
+    let Some((context, config, api)) = operation_context(bot, state).await? else {
+        return Ok(());
+    };
+    let Some(images) = operation_images(bot, event, &context).await? else {
+        return Ok(());
+    };
+    let Some(image) = images.first() else {
+        bot.send("请附带一张图片。").await?;
+        return Ok(());
+    };
+    send_image_result(bot, &config, api.flip_horizontal(image).await).await
+}
+
+#[nuono_command(pattern = "竖直翻转", aliases = ["上翻", "下翻"], description = "竖直翻转图片", usage = "竖直翻转")]
+async fn flip_vertical(
+    bot: &Bot,
+    event: &Event<'_>,
+    _data: MatchData,
+    state: &MemesState,
+) -> Result<()> {
+    let Some((context, config, api)) = operation_context(bot, state).await? else {
+        return Ok(());
+    };
+    let Some(images) = operation_images(bot, event, &context).await? else {
+        return Ok(());
+    };
+    let Some(image) = images.first() else {
+        bot.send("请附带一张图片。").await?;
+        return Ok(());
+    };
+    send_image_result(bot, &config, api.flip_vertical(image).await).await
+}
+
+#[nuono_command(
+    pattern = "旋转",
+    description = "旋转图片，默认 90 度",
+    usage = "旋转 [角度]"
+)]
+async fn rotate_image(
+    bot: &Bot,
+    event: &Event<'_>,
+    data: MatchData,
+    state: &MemesState,
+) -> Result<()> {
+    let Some((context, config, api)) = operation_context(bot, state).await? else {
+        return Ok(());
+    };
+    let Some(images) = operation_images(bot, event, &context).await? else {
+        return Ok(());
+    };
+    let Some(image) = images.first() else {
+        bot.send("请附带一张图片。").await?;
+        return Ok(());
+    };
+    let degrees = match data.args.trim() {
+        "" => None,
+        value => match value.parse::<f32>() {
+            Ok(value) => Some(value),
+            Err(_) => {
+                bot.send("角度必须是数字，例如：旋转 90").await?;
+                return Ok(());
+            }
+        },
+    };
+    send_image_result(bot, &config, api.rotate(image, degrees).await).await
+}
+
+#[nuono_command(
+    pattern = "缩放",
+    description = "按尺寸或百分比缩放图片",
+    usage = "缩放 100x100 / 100x / 50%"
+)]
+async fn resize_image(
+    bot: &Bot,
+    event: &Event<'_>,
+    data: MatchData,
+    state: &MemesState,
+) -> Result<()> {
+    let Some((context, config, api)) = operation_context(bot, state).await? else {
+        return Ok(());
+    };
+    let Some(images) = operation_images(bot, event, &context).await? else {
+        return Ok(());
+    };
+    let Some(image) = images.first() else {
+        bot.send("请附带一张图片。").await?;
+        return Ok(());
+    };
+    let value = data.args.trim();
+    let (width, height) = if let Some(percent) = value.strip_suffix('%') {
+        let Ok(percent) = percent.parse::<f64>() else {
+            bot.send("缩放格式示例：100x100、100x、50%").await?;
+            return Ok(());
+        };
+        let info = match api.inspect_image(image).await {
+            Ok(info) => info,
+            Err(error) => {
+                reply_api_error(bot, &config, &error).await?;
+                return Ok(());
+            }
+        };
+        (
+            Some((f64::from(info.width) * percent / 100.0).round() as i32),
+            Some((f64::from(info.height) * percent / 100.0).round() as i32),
+        )
+    } else {
+        let mut parts = value.split(['x', 'X', '*', ',']);
+        let width_text = parts.next().unwrap_or("").trim();
+        let height_text = parts.next().unwrap_or("").trim();
+        if width_text.is_empty() && height_text.is_empty() {
+            bot.send("缩放格式示例：100x100、100x、50%").await?;
+            return Ok(());
+        }
+        let width = width_text.parse::<i32>().ok();
+        let height = height_text.parse::<i32>().ok();
+        if width.is_none() && height.is_none() {
+            bot.send("缩放格式示例：100x100、100x、50%").await?;
+            return Ok(());
+        }
+        (width, height)
+    };
+    send_image_result(bot, &config, api.resize(image, width, height).await).await
+}
+
+#[nuono_command(
+    pattern = "裁剪",
+    description = "按尺寸、比例或边界裁剪图片",
+    usage = "裁剪 100x100 / 2:1 / 0,0,100,100"
+)]
+async fn crop_image(
+    bot: &Bot,
+    event: &Event<'_>,
+    data: MatchData,
+    state: &MemesState,
+) -> Result<()> {
+    let Some((context, config, api)) = operation_context(bot, state).await? else {
+        return Ok(());
+    };
+    let Some(images) = operation_images(bot, event, &context).await? else {
+        return Ok(());
+    };
+    let Some(image) = images.first() else {
+        bot.send("请附带一张图片。").await?;
+        return Ok(());
+    };
+    let value = data.args.trim();
+    if let Some((left, top, right, bottom)) = parse_crop_bounds(value) {
+        return send_image_result(
+            bot,
+            &config,
+            api.crop(image, Some(left), Some(top), Some(right), Some(bottom))
+                .await,
+        )
+        .await;
+    }
+
+    let info = match api.inspect_image(image).await {
+        Ok(info) => info,
+        Err(error) => {
+            reply_api_error(bot, &config, &error).await?;
+            return Ok(());
+        }
+    };
+    let Some((width, height)) = parse_crop_size(value, info.width, info.height) else {
+        bot.send("裁剪格式示例：100x100、2:1、0,0,100,100").await?;
+        return Ok(());
+    };
+    let left = (i32::try_from(info.width).unwrap_or(i32::MAX) - width) / 2;
+    let top = (i32::try_from(info.height).unwrap_or(i32::MAX) - height) / 2;
+    let right = left + width;
+    let bottom = top + height;
+    send_image_result(
+        bot,
+        &config,
+        api.crop(image, Some(left), Some(top), Some(right), Some(bottom))
+            .await,
+    )
+    .await
+}
+
+#[nuono_command(pattern = "灰度图", aliases = ["黑白"], description = "把图片转成灰度图", usage = "灰度图")]
+async fn grayscale_image(
+    bot: &Bot,
+    event: &Event<'_>,
+    _data: MatchData,
+    state: &MemesState,
+) -> Result<()> {
+    let Some((context, config, api)) = operation_context(bot, state).await? else {
+        return Ok(());
+    };
+    let Some(images) = operation_images(bot, event, &context).await? else {
+        return Ok(());
+    };
+    let Some(image) = images.first() else {
+        bot.send("请附带一张图片。").await?;
+        return Ok(());
+    };
+    send_image_result(bot, &config, api.grayscale(image).await).await
+}
+
+#[nuono_command(pattern = "反相", aliases = ["反色"], description = "反相图片颜色", usage = "反相")]
+async fn invert_image(
+    bot: &Bot,
+    event: &Event<'_>,
+    _data: MatchData,
+    state: &MemesState,
+) -> Result<()> {
+    let Some((context, config, api)) = operation_context(bot, state).await? else {
+        return Ok(());
+    };
+    let Some(images) = operation_images(bot, event, &context).await? else {
+        return Ok(());
+    };
+    let Some(image) = images.first() else {
+        bot.send("请附带一张图片。").await?;
+        return Ok(());
+    };
+    send_image_result(bot, &config, api.invert(image).await).await
+}
+
+#[nuono_command(
+    pattern = "横向拼接",
+    description = "把多张图片横向拼接",
+    usage = "横向拼接（至少两张图）"
+)]
+async fn merge_horizontal(
+    bot: &Bot,
+    event: &Event<'_>,
+    _data: MatchData,
+    state: &MemesState,
+) -> Result<()> {
+    merge_images(bot, event, state, true).await
+}
+
+#[nuono_command(
+    pattern = "纵向拼接",
+    description = "把多张图片纵向拼接",
+    usage = "纵向拼接（至少两张图）"
+)]
+async fn merge_vertical(
+    bot: &Bot,
+    event: &Event<'_>,
+    _data: MatchData,
+    state: &MemesState,
+) -> Result<()> {
+    merge_images(bot, event, state, false).await
+}
+
+async fn merge_images(
+    bot: &Bot,
+    event: &Event<'_>,
+    state: &MemesState,
+    horizontal: bool,
+) -> Result<()> {
+    let Some((context, config, api)) = operation_context(bot, state).await? else {
+        return Ok(());
+    };
+    let Some(images) = operation_images(bot, event, &context).await? else {
+        return Ok(());
+    };
+    if images.len() < 2 {
+        bot.send("拼接至少需要两张图片。").await?;
+        return Ok(());
+    }
+    let result = if horizontal {
+        api.merge_horizontal(&images).await
+    } else {
+        api.merge_vertical(&images).await
+    };
+    send_image_result(bot, &config, result).await
+}
+
+#[nuono_command(
+    pattern = "gif分解",
+    description = "把 GIF 拆成多张图片",
+    usage = "gif分解"
+)]
+async fn gif_split(
+    bot: &Bot,
+    event: &Event<'_>,
+    _data: MatchData,
+    state: &MemesState,
+) -> Result<()> {
+    let Some((context, config, api)) = operation_context(bot, state).await? else {
+        return Ok(());
+    };
+    let Some(images) = operation_images(bot, event, &context).await? else {
+        return Ok(());
+    };
+    let Some(image) = images.first() else {
+        bot.send("请附带一张 GIF 图片。").await?;
+        return Ok(());
+    };
+    send_images_result(bot, &config, api.gif_split(image).await, 10).await
+}
+
+#[nuono_command(
+    pattern = "gif合成",
+    description = "把多张图片合成 GIF",
+    usage = "gif合成 [帧间隔秒]"
+)]
+async fn gif_merge(
+    bot: &Bot,
+    event: &Event<'_>,
+    data: MatchData,
+    state: &MemesState,
+) -> Result<()> {
+    let Some((context, config, api)) = operation_context(bot, state).await? else {
+        return Ok(());
+    };
+    let Some(images) = operation_images(bot, event, &context).await? else {
+        return Ok(());
+    };
+    if images.len() < 2 {
+        bot.send("gif合成至少需要两张图片。").await?;
+        return Ok(());
+    }
+    let duration = match data.args.trim() {
+        "" => None,
+        value => match value.parse::<f32>() {
+            Ok(value) => Some(value),
+            Err(_) => {
+                bot.send("帧间隔必须是数字，例如：gif合成 0.1").await?;
+                return Ok(());
+            }
+        },
+    };
+    send_image_result(bot, &config, api.gif_merge(&images, duration).await).await
+}
+
+#[nuono_command(pattern = "gif倒放", aliases = ["倒放"], description = "倒放 GIF", usage = "gif倒放")]
+async fn gif_reverse(
+    bot: &Bot,
+    event: &Event<'_>,
+    _data: MatchData,
+    state: &MemesState,
+) -> Result<()> {
+    let Some((context, config, api)) = operation_context(bot, state).await? else {
+        return Ok(());
+    };
+    let Some(images) = operation_images(bot, event, &context).await? else {
+        return Ok(());
+    };
+    let Some(image) = images.first() else {
+        bot.send("请附带一张 GIF 图片。").await?;
+        return Ok(());
+    };
+    send_image_result(bot, &config, api.gif_reverse(image).await).await
+}
+
+#[nuono_command(
+    pattern = "gif变速",
+    description = "调整 GIF 播放速度",
+    usage = "gif变速 0.5x / 50% / 20fps / 0.05s"
+)]
+async fn gif_change_duration(
+    bot: &Bot,
+    event: &Event<'_>,
+    data: MatchData,
+    state: &MemesState,
+) -> Result<()> {
+    let Some((context, config, api)) = operation_context(bot, state).await? else {
+        return Ok(());
+    };
+    let Some(images) = operation_images(bot, event, &context).await? else {
+        return Ok(());
+    };
+    let Some(image) = images.first() else {
+        bot.send("请附带一张 GIF 图片。").await?;
+        return Ok(());
+    };
+    let info = match api.inspect_image(image).await {
+        Ok(info) => info,
+        Err(error) => {
+            reply_api_error(bot, &config, &error).await?;
+            return Ok(());
+        }
+    };
+    let Some(duration) = parse_gif_duration(data.args.trim(), info.average_duration) else {
+        bot.send("变速格式示例：0.5x、50%、20fps、0.05s").await?;
+        return Ok(());
+    };
+    if duration < 0.02 {
+        bot.send(format!(
+            "帧间隔必须大于 0.02 秒（不超过 50 FPS），当前 {duration:.3} 秒。"
+        ))
+        .await?;
+        return Ok(());
+    }
+    send_image_result(bot, &config, api.gif_change_duration(image, duration).await).await
+}
+
+async fn operation_context(
+    bot: &Bot,
+    state: &MemesState,
+) -> Result<Option<(PluginContext, Config, MemeApi)>> {
+    let Some((context, config)) = ready(bot, state).await? else {
+        return Ok(None);
+    };
+    let api = match build_api(&context, &config) {
+        Ok(api) => api,
+        Err(error) => {
+            reply_api_error(bot, &config, &error).await?;
+            return Ok(None);
+        }
+    };
+    Ok(Some((context, config, api)))
+}
+
+async fn operation_images(
+    bot: &Bot,
+    event: &Event<'_>,
+    context: &PluginContext,
+) -> Result<Option<Vec<Vec<u8>>>> {
+    let mut sources = inputs::current_image_sources(event);
+    match inputs::reply_image_sources(bot, event).await {
+        Ok(reply_sources) => sources.extend(reply_sources),
+        Err(message) => {
+            bot.send(message).await?;
+            return Ok(None);
+        }
+    }
+    match inputs::read_images(bot, event, context, &sources).await {
+        Ok(images) => Ok(Some(images.into_iter().map(|image| image.data).collect())),
+        Err(message) => {
+            bot.send(message).await?;
+            Ok(None)
+        }
+    }
+}
+
+async fn send_image_result(
+    bot: &Bot,
+    config: &Config,
+    result: std::result::Result<Vec<u8>, ApiError>,
+) -> Result<()> {
+    match result {
+        Ok(bytes) => {
+            bot.send_image(bytes).await?;
+        }
+        Err(error) => {
+            reply_api_error(bot, config, &error).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn send_images_result(
+    bot: &Bot,
+    config: &Config,
+    result: std::result::Result<Vec<Vec<u8>>, ApiError>,
+    limit: usize,
+) -> Result<()> {
+    match result {
+        Ok(images) => {
+            let total = images.len();
+            if total == 0 {
+                bot.send("服务没有返回图片。").await?;
+                return Ok(());
+            }
+            for image in images.into_iter().take(limit) {
+                bot.send_image(image).await?;
+            }
+            if total > limit {
+                bot.send(format!("共 {total} 张，已发送前 {limit} 张。"))
+                    .await?;
+            }
+        }
+        Err(error) => {
+            reply_api_error(bot, config, &error).await?;
+        }
+    }
+    Ok(())
+}
+
+fn parse_crop_bounds(value: &str) -> Option<(i32, i32, i32, i32)> {
+    let parts = value
+        .split([',', ' ', '，'])
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>();
+    if parts.len() != 4 {
+        return None;
+    }
+    Some((
+        parts[0].parse().ok()?,
+        parts[1].parse().ok()?,
+        parts[2].parse().ok()?,
+        parts[3].parse().ok()?,
+    ))
+}
+
+fn parse_crop_size(value: &str, image_width: u32, image_height: u32) -> Option<(i32, i32)> {
+    if let Some((width, height)) = value.split_once(':') {
+        let width_ratio: f64 = width.trim().parse().ok()?;
+        let height_ratio: f64 = height.trim().parse().ok()?;
+        if width_ratio <= 0.0 || height_ratio <= 0.0 {
+            return None;
+        }
+        let size =
+            (f64::from(image_width) / width_ratio).min(f64::from(image_height) / height_ratio);
+        return Some((
+            (width_ratio * size).round() as i32,
+            (height_ratio * size).round() as i32,
+        ));
+    }
+    let (width, height) = value.split_once(['x', 'X', '*'])?;
+    Some((width.trim().parse().ok()?, height.trim().parse().ok()?))
+}
+
+fn parse_gif_duration(value: &str, average: Option<f32>) -> Option<f32> {
+    let average = average.unwrap_or(0.1);
+    let lower = value.to_ascii_lowercase();
+    if let Some(fps) = lower.strip_suffix("fps") {
+        let fps: f32 = fps.trim().parse().ok()?;
+        return (fps > 0.0).then_some(1.0 / fps);
+    }
+    if let Some(millis) = lower.strip_suffix("ms") {
+        let millis: f32 = millis.trim().parse().ok()?;
+        return (millis > 0.0).then_some(millis / 1000.0);
+    }
+    if let Some(seconds) = lower.strip_suffix('s') {
+        let seconds: f32 = seconds.trim().parse().ok()?;
+        return (seconds > 0.0).then_some(seconds);
+    }
+    if let Some(factor) = lower.strip_suffix('x') {
+        let factor: f32 = factor.trim().parse().ok()?;
+        return (factor > 0.0).then_some(average / factor);
+    }
+    if let Some(percent) = lower.strip_suffix('%') {
+        let percent: f32 = percent.trim().parse().ok()?;
+        return (percent > 0.0).then_some(average / (percent / 100.0));
+    }
+    None
+}
+
+struct MemeInput {
+    texts: Vec<String>,
+    sources: Vec<String>,
+    avatars: Vec<IdentityRef>,
+    options: Value,
+}
+
+enum MemeOutcome {
+    Image(Vec<u8>),
+    Text(String),
+}
+
+async fn prepare_meme(
+    bot: &Bot,
+    event: &Event<'_>,
+    context: &PluginContext,
+    config: &Config,
+    info: &MemeInfo,
+    input: MemeInput,
+) -> Result<MemeOutcome> {
+    let MemeInput {
+        texts,
+        mut sources,
+        avatars,
+        options,
+    } = input;
+    let texts = match fit_texts(info, texts) {
+        Ok(texts) => texts,
+        Err(message) => return Ok(MemeOutcome::Text(message)),
+    };
+
+    let max_images = info.params.max_images;
+    sources.truncate(max_images);
+    let mut images = match inputs::read_images(bot, event, context, &sources).await {
+        Ok(images) => images,
+        Err(message) => return Ok(MemeOutcome::Text(message)),
+    };
+
+    let self_identity = inputs::self_identity(event);
+    let mut used_self_avatar = false;
+    for identity in avatars {
+        if self_identity
+            .as_ref()
+            .is_some_and(|current| current == &identity)
+        {
+            used_self_avatar = true;
+        }
+        match inputs::read_avatar(bot, event, context, &identity).await {
+            Ok(Some(data)) => images.push(ImageInput {
+                name: "avatar".to_string(),
+                data,
+            }),
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(error = %error, "读取 @ 头像失败");
+            }
+        }
+    }
+
+    if images.len() < info.params.min_images
+        && config.auto_avatar
+        && let Some(identity) = self_identity.as_ref()
+        && !used_self_avatar
+    {
+        match inputs::read_avatar(bot, event, context, identity).await {
+            Ok(Some(data)) => images.push(ImageInput {
+                name: event.sender_nick().trim().to_string(),
+                data,
+            }),
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(error = %error, "读取发送者头像失败");
+            }
+        }
+    }
+
+    images.truncate(max_images);
+    if images.len() < info.params.min_images {
+        return Ok(MemeOutcome::Text(format!(
+            "这个表情需要 {} 张图片，当前 {} 张。请把图片和指令放在同一条消息里，或 @ 需要的人。",
+            range_text(info.params.min_images, info.params.max_images),
+            images.len()
+        )));
+    }
+
+    let api = match build_api(context, config) {
+        Ok(api) => api,
+        Err(error) => return Ok(MemeOutcome::Text(error.user_message(&config.api_url))),
+    };
+    match api.generate(&info.key, &texts, &images, &options).await {
+        Ok(bytes) => Ok(MemeOutcome::Image(bytes)),
+        Err(error) => Ok(MemeOutcome::Text(error.user_message(&config.api_url))),
+    }
+}
+
+fn context_and_config(state: &MemesState) -> Result<(PluginContext, Config)> {
+    let context = state.runtime.context()?;
+    let config = context.typed_config::<Config>()?;
+    Ok((context, config))
+}
+
+async fn ready(bot: &Bot, state: &MemesState) -> Result<Option<(PluginContext, Config)>> {
+    let (context, config) = context_and_config(state)?;
+    if generator::will_auto_install(&context, &config).await {
+        bot.send(
+            "本机 meme-generator 未运行，正在自动安装/启动。首次需要下载约 414 MB 表情资源，可能耗时数分钟。",
+        )
+        .await?;
+    }
+    if let Err(error) = generator::ensure(&state.generator, &context, &config).await {
+        tracing::warn!(error = %error, "自动准备 meme-generator 失败");
+        bot.send(format!("自动准备 meme-generator 失败：{error:#}"))
+            .await?;
+        return Ok(None);
+    }
+    Ok(Some((context, config)))
+}
+
+fn build_api(context: &PluginContext, config: &Config) -> std::result::Result<MemeApi, ApiError> {
+    let http = build_http(context.http(), config.timeout())?;
+    MemeApi::new(&config.api_url, http)
+}
+
+async fn load_infos(
+    state: &MemesState,
+    context: &PluginContext,
+    config: &Config,
+) -> std::result::Result<Arc<Vec<MemeInfo>>, ApiError> {
+    let cached = lock_read(&state.infos).clone();
+    if let Some(infos) = cached {
+        return Ok(infos);
+    }
+    let api = build_api(context, config)?;
+    let infos = Arc::new(api.infos().await?);
+    *lock_write(&state.infos) = Some(infos.clone());
+    Ok(infos)
+}
+
+async fn reply_api_error(bot: &Bot, config: &Config, error: &ApiError) -> Result<()> {
+    tracing::warn!(error = %error, "meme generator request failed");
+    bot.send(error.user_message(&config.api_url)).await?;
+    Ok(())
+}
+
+fn first_keyword(info: &MemeInfo) -> String {
+    info.keywords
+        .first()
+        .cloned()
+        .unwrap_or_else(|| info.key.clone())
+}
+
+fn is_reserved_command(text: &str) -> bool {
+    RESERVED_COMMANDS
+        .iter()
+        .any(|command| starts_command(text, command))
+}
+
+fn starts_command(text: &str, command: &str) -> bool {
+    text.get(..command.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(command))
+        && text.get(command.len()..).is_some_and(command_boundary)
+}
+
+fn command_boundary(rest: &str) -> bool {
+    rest.chars().next().is_none_or(|character| {
+        character.is_whitespace()
+            || matches!(
+                character,
+                '，' | '。' | '、' | ',' | '.' | '!' | '?' | ':' | ';'
+            )
+    })
+}
+
+fn strip_command_prefix<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    let prefix = prefix.trim();
+    if prefix.is_empty() {
+        return Some(text);
+    }
+    let head = text.get(..prefix.len())?;
+    if !head.eq_ignore_ascii_case(prefix) {
+        return None;
+    }
+    Some(text[prefix.len()..].trim_start())
+}
+
+fn avatars_for_texts(event: &Event<'_>, texts: &mut Vec<String>) -> Vec<IdentityRef> {
+    let mut avatars = Vec::new();
+    if let Some(actor) = inputs::self_identity(event)
+        && texts.iter().any(|text| text == "自己")
+    {
+        texts.retain(|text| text != "自己");
+        avatars.push(actor);
+    }
+    avatars.extend(inputs::mentioned_identities(event));
+    avatars
+}
+
+fn split_texts(raw: &str) -> Vec<String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    raw.split(['|', '｜'])
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+fn fit_texts(info: &MemeInfo, texts: Vec<String>) -> std::result::Result<Vec<String>, String> {
+    let mut texts = if texts.is_empty() && !info.params.default_texts.is_empty() {
+        info.params.default_texts.clone()
+    } else {
+        texts
+    };
+    if texts.len() > info.params.max_texts {
+        texts.truncate(info.params.max_texts);
+    }
+    if texts.len() < info.params.min_texts {
+        return Err(format!(
+            "这个表情需要 {} 段文字，当前 {} 段。多段文字用 | 分隔。",
+            range_text(info.params.min_texts, info.params.max_texts),
+            texts.len()
+        ));
+    }
+    Ok(texts)
+}
+
+fn count_range(min: usize, max: usize, unit: &str) -> String {
+    if min == 0 && max == 0 {
+        "不需要".to_string()
+    } else if min == max {
+        format!("{min} {unit}")
+    } else {
+        format!("{min}~{max} {unit}")
+    }
+}
+
+fn range_text(min: usize, max: usize) -> String {
+    if min == max {
+        min.to_string()
+    } else {
+        format!("{min}~{max}")
+    }
+}
+
+fn random_index(length: usize) -> usize {
+    if length <= 1 {
+        return 0;
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    (nanos % length as u128) as usize
+}
+
+fn lock_read<T>(lock: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
+    lock.read().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn lock_write<T>(lock: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
+    lock.write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[nuono_plugin(
+    name = "nuono-plugin-memes-api",
+    version = "0.3.0",
+    description = "调用 meme-generator API 制作表情包，支持服务端全部模板",
+    state_fields = "state"
+)]
+impl Plugin for Memes {
+    fn display_name(&self) -> &str {
+        "表情包制作"
+    }
+
+    fn event_filter(&self) -> PluginEventFilter {
+        PluginEventFilter::MESSAGES
+    }
+
+    fn config_fields(&self) -> Vec<PluginConfigField> {
+        Config::get_schema()
+    }
+
+    async fn on_load(&mut self, ctx: &PluginContext) -> Result<()> {
+        self.state.runtime.bind(ctx)
+    }
+
+    async fn on_enable(&mut self) -> Result<()> {
+        let context = self.state.runtime.context()?;
+        let config = context.typed_config::<Config>()?;
+        let state = self.state.clone();
+        let worker = context.clone();
+        context.spawn("memes-warmup", async move {
+            if let Err(error) = generator::ensure(&state.generator, &worker, &config).await {
+                tracing::warn!(error = %error, "准备 meme-generator 失败");
+                return;
+            }
+            if let Err(error) = load_infos(&state, &worker, &config).await {
+                tracing::warn!(error = %error, "预加载表情列表失败");
+            }
+        });
+        Ok(())
+    }
+
+    async fn on_event(&self, event: &Event) -> Result<PluginResponse> {
+        let context = self.state.runtime.context()?;
+        let config = context.typed_config::<Config>()?;
+        let text = event.command_text().trim();
+        if text.is_empty() || is_reserved_command(text) {
+            return Ok(PluginResponse::Continue);
+        }
+        let Some(rest) = strip_command_prefix(text, &config.command_prefix) else {
+            return Ok(PluginResponse::Continue);
+        };
+        let explicit_prefix = !config.command_prefix.trim().is_empty();
+        if rest.is_empty() {
+            if explicit_prefix && let Some(bot) = context.bot() {
+                bot.send(HELP).await?;
+                return Ok(PluginResponse::Stop);
+            }
+            return Ok(PluginResponse::Continue);
+        }
+        let Some(bot) = context.bot().cloned() else {
+            return Ok(PluginResponse::Continue);
+        };
+        if !lock_read(&self.state.infos).is_some() {
+            if !explicit_prefix {
+                return Ok(PluginResponse::Continue);
+            }
+            if let Err(error) = generator::ensure(&self.state.generator, &context, &config).await {
+                tracing::warn!(error = %error, "自动准备 meme-generator 失败");
+                return Ok(event.reply_text(format!("自动准备 meme-generator 失败：{error:#}")));
+            }
+        }
+        let response = handle_make(
+            &bot,
+            event,
+            rest,
+            &self.state,
+            &context,
+            &config,
+            explicit_prefix,
+        )
+        .await?;
+        if explicit_prefix && matches!(response, PluginResponse::Continue) {
+            return Ok(event.reply_text(format!(
+                "没找到表情「{rest}」。发送「表情列表」查看关键词，或「表情搜索 <词>」查找。"
+            )));
+        }
+        Ok(response)
+    }
+
+    async fn on_config_changed(&mut self, _config: &Value) -> Result<()> {
+        *lock_write(&self.state.infos) = None;
+        Ok(())
+    }
+
+    async fn on_disable(&mut self) -> Result<()> {
+        generator::stop(&self.state.generator).await;
+        Ok(())
+    }
+
+    async fn on_unload(&mut self) -> Result<()> {
+        generator::stop(&self.state.generator).await;
+        Ok(())
+    }
+}
+
+register_plugin!(Memes);
+
+#[cfg(test)]
+fn response_payloads(response: PluginResponse) -> Vec<String> {
+    let PluginResponse::Reply(action) = response else {
+        return Vec::new();
+    };
+    let message = &action["params"]["message"];
+    if let Some(segments) = message.as_array() {
+        segments
+            .iter()
+            .map(|segment| nuono_plugin::serde_json::to_string(segment).unwrap())
+            .collect()
+    } else {
+        vec![nuono_plugin::serde_json::to_string(message).unwrap()]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{fail_info, start_mock, start_mock_with};
+    use nuono_plugin::serde_json::json;
+    use nuono_plugin_test::{TestBot, TestHost, group_event};
+
+    async fn loaded_plugin(api_url: &str) -> (TestHost, Memes) {
+        let host = TestHost::new().unwrap();
+        let mut plugin = Memes::default();
+        let context = host
+            .context(plugin.name(), json!({"api_url": api_url}))
+            .unwrap();
+        plugin.on_load(&context).await.unwrap();
+        (host, plugin)
+    }
+
+    async fn call_with_args(
+        test: &TestBot,
+        plugin: &Memes,
+        command: &str,
+        args: &str,
+        raw_text: &str,
+    ) {
+        let raw = group_event(123, 456, raw_text);
+        let event = Event::new(&raw);
+        let data = MatchData::new(command.to_string()).with_args(args.to_string());
+        test.call_command_with(plugin, command, &event, data)
+            .await
+            .unwrap();
+    }
+
+    async fn call_make(test: &TestBot, plugin: &Memes, args: &str, raw_text: &str) -> Vec<String> {
+        let raw = group_event(123, 456, raw_text);
+        let event = Event::new(&raw);
+        let context = plugin.state.runtime.context().unwrap();
+        let config = context.typed_config::<Config>().unwrap();
+        let response = handle_make(
+            test.bot(),
+            &event,
+            args,
+            &plugin.state,
+            &context,
+            &config,
+            false,
+        )
+        .await
+        .unwrap();
+        response_payloads(response)
+    }
+
+    fn image_messages(test: &TestBot) -> Vec<String> {
+        test.sent_messages()
+            .iter()
+            .map(|message| nuono_plugin::serde_json::to_string(message).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn config_declaration_is_valid() {
+        nuono_plugin::config_validation::validate_config_fields(&Config::get_schema()).unwrap();
+        let config = Config::from_value(&json!({})).unwrap();
+        assert_eq!(config.api_url, "http://127.0.0.1:2233");
+        assert_eq!(config.timeout_secs, 60);
+        assert_eq!(config.list_limit, 60);
+        assert_eq!(config.command_prefix, "");
+    }
+
+    #[test]
+    fn commands_are_registered() {
+        let plugin = Memes::default();
+        let names = plugin
+            .commands()
+            .into_iter()
+            .map(|command| command.name)
+            .collect::<Vec<_>>();
+        for name in ["表情列表", "表情详情", "表情搜索", "随机表情", "表情更新"]
+        {
+            assert!(names.iter().any(|item| item == name), "missing {name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn lists_service_keywords() {
+        let mock = start_mock().await;
+        let (_host, plugin) = loaded_plugin(&mock.base_url).await;
+        let test = TestBot::new().in_group(123);
+        let raw = group_event(123, 456, "表情列表");
+        test.call_command(&plugin, "表情列表", &raw).await.unwrap();
+
+        let texts = test.sent_texts();
+        assert_eq!(texts.len(), 1);
+        assert!(texts[0].contains("服务端共 2 个表情"));
+        assert!(texts[0].contains("测试"));
+        assert!(texts[0].contains("要图"));
+    }
+
+    #[tokio::test]
+    async fn generates_text_meme_and_sends_texts() {
+        let mock = start_mock().await;
+        let (_host, plugin) = loaded_plugin(&mock.base_url).await;
+        let test = TestBot::new().in_group(123);
+        let images = call_make(&test, &plugin, "测试 上句|下句", "测试 上句|下句").await;
+        assert_eq!(images.len(), 1);
+        assert!(
+            images[0].contains("base64://iVBORw0KGgo"),
+            "expected PNG image, got {}",
+            images[0]
+        );
+
+        let requests = mock.requests();
+        let generate = requests
+            .iter()
+            .find(|request| request.path == "/memes/test")
+            .expect("generate request");
+        let body = generate.body.as_ref().unwrap();
+        assert_eq!(body["texts"], json!(["上句", "下句"]));
+        assert_eq!(body["images"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn parses_template_option_into_generate_payload() {
+        let mock = start_mock().await;
+        let (_host, plugin) = loaded_plugin(&mock.base_url).await;
+        let test = TestBot::new().in_group(123);
+        call_make(
+            &test,
+            &plugin,
+            "测试 --mood happy 上句|下句",
+            "测试 --mood happy 上句|下句",
+        )
+        .await;
+
+        let requests = mock.requests();
+        let generate = requests
+            .iter()
+            .find(|request| request.path == "/memes/test")
+            .expect("generate request");
+        assert_eq!(
+            generate.body.as_ref().unwrap()["options"],
+            json!({"mood": "happy"})
+        );
+        assert_eq!(
+            generate.body.as_ref().unwrap()["texts"],
+            json!(["上句", "下句"])
+        );
+    }
+
+    #[tokio::test]
+    async fn shortcut_matches_and_sets_options() {
+        let mock = start_mock().await;
+        let (_host, plugin) = loaded_plugin(&mock.base_url).await;
+        let test = TestBot::new().in_group(123);
+        call_make(&test, &plugin, "开心测试 上句", "开心测试 上句").await;
+
+        let requests = mock.requests();
+        let generate = requests
+            .iter()
+            .find(|request| request.path == "/memes/test")
+            .expect("generate request");
+        assert_eq!(
+            generate.body.as_ref().unwrap()["options"],
+            json!({"mood": "happy"})
+        );
+        assert_eq!(generate.body.as_ref().unwrap()["texts"], json!(["上句"]));
+    }
+
+    #[tokio::test]
+    async fn detail_lists_options_and_shortcuts() {
+        let mock = start_mock().await;
+        let (_host, plugin) = loaded_plugin(&mock.base_url).await;
+        let test = TestBot::new().in_group(123);
+        call_with_args(&test, &plugin, "表情详情", "测试", "表情详情 测试").await;
+        let text = &test.sent_texts()[0];
+        assert!(text.contains("--mood"), "{text}");
+        assert!(text.contains("开心测试"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn uses_default_text_when_missing() {
+        let mock = start_mock().await;
+        let (_host, plugin) = loaded_plugin(&mock.base_url).await;
+        let test = TestBot::new().in_group(123);
+        let images = call_make(&test, &plugin, "测试", "测试").await;
+        assert_eq!(images.len(), 1);
+        let requests = mock.requests();
+        let generate = requests
+            .iter()
+            .find(|request| request.path == "/memes/test")
+            .expect("generate request");
+        assert_eq!(
+            generate.body.as_ref().unwrap()["texts"],
+            json!(["默认文字"])
+        );
+    }
+
+    #[tokio::test]
+    async fn reports_missing_image_without_calling_generate() {
+        let mock = start_mock().await;
+        let (_host, plugin) = loaded_plugin(&mock.base_url).await;
+        let test = TestBot::new().in_group(123);
+        let payloads = call_make(&test, &plugin, "要图", "要图").await;
+        assert!(
+            payloads
+                .iter()
+                .any(|payload| payload.contains("需要 1 张图片"))
+        );
+        assert!(
+            mock.requests()
+                .iter()
+                .all(|request| request.path != "/memes/needimage")
+        );
+    }
+
+    #[tokio::test]
+    async fn reports_remote_api_error_message() {
+        let mock = start_mock_with(vec![fail_info()]).await;
+        let (_host, plugin) = loaded_plugin(&mock.base_url).await;
+        let test = TestBot::new().in_group(123);
+        let texts = call_make(&test, &plugin, "错误", "错误").await;
+        assert!(
+            texts.iter().any(|text| text.contains("文字数量不符")),
+            "got {texts:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_updates_cache_and_reports_version() {
+        let mock = start_mock().await;
+        let (_host, plugin) = loaded_plugin(&mock.base_url).await;
+        let test = TestBot::new().in_group(123);
+        let raw = group_event(123, 456, "表情更新");
+        test.call_command(&plugin, "表情更新", &raw).await.unwrap();
+
+        let text = &test.sent_texts()[0];
+        assert!(text.contains("表情已更新：2 个"));
+        assert!(text.contains("test-1.0"));
+    }
+
+    #[tokio::test]
+    async fn search_lists_service_results() {
+        let mock = start_mock().await;
+        let (_host, plugin) = loaded_plugin(&mock.base_url).await;
+        let test = TestBot::new().in_group(123);
+        call_with_args(&test, &plugin, "表情搜索", "测试", "表情搜索 测试").await;
+
+        let text = &test.sent_texts()[0];
+        assert!(text.contains("找到 1 个相关表情"));
+        assert!(text.contains("测试（test）"));
+    }
+
+    #[tokio::test]
+    async fn random_meme_returns_an_image() {
+        let mock = start_mock().await;
+        let (_host, plugin) = loaded_plugin(&mock.base_url).await;
+        let test = TestBot::new().in_group(123);
+        call_with_args(&test, &plugin, "随机表情", "一句话", "随机表情 一句话").await;
+
+        assert_eq!(image_messages(&test).len(), 1);
+    }
+
+    #[test]
+    fn image_operation_parsers() {
+        assert_eq!(parse_crop_bounds("0,0,100,100"), Some((0, 0, 100, 100)));
+        assert_eq!(parse_crop_size("2:1", 200, 100), Some((200, 100)));
+        assert_eq!(parse_gif_duration("20fps", None), Some(0.05));
+        assert_eq!(parse_gif_duration("0.5x", Some(0.1)), Some(0.2));
+        assert_eq!(parse_gif_duration("50%", Some(0.1)), Some(0.2));
+        assert_eq!(parse_gif_duration("100ms", None), Some(0.1));
+        assert!(parse_gif_duration("bad", None).is_none());
+    }
+
+    #[test]
+    fn command_prefix_helpers() {
+        assert_eq!(
+            strip_command_prefix("表情爱丽丝说 你好", "表情"),
+            Some("爱丽丝说 你好")
+        );
+        assert_eq!(
+            strip_command_prefix("表情 爱丽丝说", "表情"),
+            Some("爱丽丝说")
+        );
+        assert_eq!(
+            strip_command_prefix("爱丽丝说 你好", ""),
+            Some("爱丽丝说 你好")
+        );
+        assert!(strip_command_prefix("爱丽丝说", "表情").is_none());
+        assert!(is_reserved_command("表情列表"));
+        assert!(is_reserved_command("图片操作"));
+        assert!(!is_reserved_command("表情列表页"));
+    }
+
+    #[tokio::test]
+    async fn reserved_command_is_not_stolen_by_direct_handler() {
+        let mock = start_mock().await;
+        let (_host, plugin) = loaded_plugin(&mock.base_url).await;
+        let raw = group_event(123, 456, "表情列表");
+        let response = plugin.on_event(&Event::new(&raw)).await.unwrap();
+        assert!(matches!(response, PluginResponse::Continue));
+    }
+
+    #[test]
+    fn text_and_query_helpers() {
+        assert_eq!(split_texts(" 上｜ 下 | 第三 "), vec!["上", "下", "第三"]);
+        assert_eq!(range_text(1, 1), "1");
+        assert_eq!(range_text(0, 2), "0~2");
+        assert_eq!(count_range(0, 0, "张"), "不需要");
+        assert_eq!(count_range(1, 2, "段"), "1~2 段");
+    }
+
+    #[test]
+    fn raw_message_image_sources_are_collected() {
+        let raw = json!({
+            "message": [
+                {"type": "text", "data": {"text": "表情 测试"}},
+                {"type": "image", "data": {"file": "base64://abc"}},
+                {"type": "image", "data": {"url": "https://example.test/a.png"}}
+            ]
+        });
+        let event = Event::new(&raw);
+        assert_eq!(
+            inputs::current_image_sources(&event),
+            vec!["base64://abc", "https://example.test/a.png"]
+        );
+    }
+}
+
+#[cfg(test)]
+mod live_tests {
+    use super::*;
+    use nuono_plugin::serde_json::json;
+    use nuono_plugin_test::{TestBot, TestHost, group_event};
+
+    #[tokio::test]
+    #[ignore = "需要 MEME_GENERATOR_BINARY 指向已下载的 meme 可执行文件"]
+    async fn live_auto_install_starts_and_stops_binary() {
+        let Ok(source) = std::env::var("MEME_GENERATOR_BINARY") else {
+            return;
+        };
+        let host = TestHost::new().unwrap();
+        let mut plugin = Memes::default();
+        let context = host
+            .context(
+                plugin.name(),
+                json!({"api_url": "http://127.0.0.1:2244", "auto_install": true}),
+            )
+            .unwrap();
+        plugin.on_load(&context).await.unwrap();
+
+        let root = context.data_dir().join("meme-generator");
+        let home = root.join("home");
+        std::fs::create_dir_all(home.join("images")).unwrap();
+        std::fs::create_dir_all(home.join("fonts")).unwrap();
+        std::fs::write(
+            home.join(".nuono-resources-ready"),
+            generator::FALLBACK_VERSION,
+        )
+        .unwrap();
+        let binary_name = if cfg!(windows) { "meme.exe" } else { "meme" };
+        std::fs::copy(source, root.join(binary_name)).unwrap();
+
+        let config = context.typed_config::<Config>().unwrap();
+        generator::ensure(&plugin.state.generator, &context, &config)
+            .await
+            .unwrap();
+        let http = nuono_plugin::PluginHttpClient::builder()
+            .timeout(std::time::Duration::from_secs(5))
+            .build();
+        let api = api::MemeApi::new("http://127.0.0.1:2244", http).unwrap();
+        assert_eq!(api.version().await.unwrap().trim(), "0.2.3");
+        generator::stop(&plugin.state.generator).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "需要本机 2233 端口运行 meme-generator"]
+    async fn live_service_lists_and_generates() {
+        let api_url =
+            std::env::var("MEMES_LIVE_URL").unwrap_or_else(|_| "http://127.0.0.1:2233".into());
+        let host = TestHost::new().unwrap();
+        let mut plugin = Memes::default();
+        let context = host
+            .context(plugin.name(), json!({"api_url": api_url}))
+            .unwrap();
+        plugin.on_load(&context).await.unwrap();
+        let test = TestBot::new().in_group(123);
+
+        let raw = group_event(123, 456, "表情列表");
+        test.call_command(&plugin, "表情列表", &raw).await.unwrap();
+        assert!(test.sent_texts()[0].contains("服务端共"));
+
+        test.clear();
+        let raw = group_event(123, 456, "anan_say 插件测试");
+        let event = Event::new(&raw);
+        let context = plugin.state.runtime.context().unwrap();
+        let config = context.typed_config::<Config>().unwrap();
+        let response = handle_make(
+            test.bot(),
+            &event,
+            "anan_say 插件测试",
+            &plugin.state,
+            &context,
+            &config,
+            false,
+        )
+        .await
+        .unwrap();
+        let images = response_payloads(response);
+        assert_eq!(images.len(), 1);
+        assert!(images[0].contains("base64://iVBORw0KGgo"), "{}", images[0]);
+    }
+}
+
+#[cfg(test)]
+mod input_tests {
+    use super::*;
+    use crate::test_support::{sample_png, start_mock};
+    use base64::engine::general_purpose::STANDARD;
+    use nuono_plugin::domain::{
+        BotIdentity, ConversationRef, DomainEvent, DomainEventKind, DomainMessage, IdentityKind,
+        IdentityRef, IdentityScheme, MessageSegment, Platform,
+    };
+    use nuono_plugin::serde_json::json;
+    use nuono_plugin_test::{TestBot, TestHost, group_event};
+
+    async fn loaded_plugin(api_url: &str) -> (TestHost, Memes) {
+        let host = TestHost::new().unwrap();
+        let mut plugin = Memes::default();
+        let context = host
+            .context(plugin.name(), json!({"api_url": api_url}))
+            .unwrap();
+        plugin.on_load(&context).await.unwrap();
+        (host, plugin)
+    }
+
+    fn onebot_domain(segments: Vec<MessageSegment>, text: &str) -> (Value, DomainEvent) {
+        let actor = IdentityRef::new(
+            Platform::OneBot,
+            IdentityKind::User,
+            IdentityScheme::Numeric,
+            "456",
+            None::<String>,
+        )
+        .unwrap();
+        let bot = BotIdentity::new(
+            "test-instance",
+            IdentityRef::new(
+                Platform::OneBot,
+                IdentityKind::Bot,
+                IdentityScheme::Numeric,
+                "10000",
+                None::<String>,
+            )
+            .unwrap(),
+            None,
+        )
+        .unwrap();
+        let raw = json!({
+            "post_type": "message",
+            "message_type": "private",
+            "platform": "onebot",
+            "self_id": "10000",
+            "route": {
+                "platform": "onebot",
+                "instance_id": "test-instance",
+                "bot_self_id": "10000"
+            },
+            "user_id": "456",
+            "message_id": "1",
+            "raw_message": text
+        });
+        let message = DomainMessage::new("1", segments, actor.clone(), raw.clone()).unwrap();
+        let conversation = ConversationRef::direct(actor.clone(), None).unwrap();
+        let timestamp = "2026-01-01T00:00:00Z".parse().unwrap();
+        let domain = DomainEvent::new(
+            "test-event-1",
+            timestamp,
+            timestamp,
+            bot,
+            Some(actor),
+            Some(conversation),
+            DomainEventKind::Message(message),
+            raw.clone(),
+        )
+        .unwrap();
+        (raw, domain)
+    }
+
+    fn connected_test() -> TestBot {
+        let test = TestBot::new().in_private(456);
+        test.connect_route(RuntimeBotRoute::new("onebot", "test-instance", "10000"));
+        test
+    }
+
+    async fn run_meme(
+        test: &TestBot,
+        plugin: &Memes,
+        raw: &Value,
+        domain: &DomainEvent,
+    ) -> Vec<String> {
+        let event = Event::with_domain(raw, Some(domain));
+        let context = plugin.state.runtime.context().unwrap();
+        let config = context.typed_config::<Config>().unwrap();
+        let response = handle_make(
+            test.bot(),
+            &event,
+            "要图",
+            &plugin.state,
+            &context,
+            &config,
+            false,
+        )
+        .await
+        .unwrap();
+        crate::response_payloads(response)
+    }
+
+    #[tokio::test]
+    async fn missing_image_uses_sender_avatar() {
+        let mock = start_mock().await;
+        let (_host, plugin) = loaded_plugin(&mock.base_url).await;
+        let mut test = connected_test();
+        test.push_reply(json!({
+            "status": "available",
+            "base64": STANDARD.encode(sample_png())
+        }));
+        let (raw, domain) = onebot_domain(vec![MessageSegment::text("表情 要图")], "表情 要图");
+
+        let images = run_meme(&test, &plugin, &raw, &domain).await;
+        assert_eq!(images.len(), 1);
+        assert!(images[0].contains("base64://iVBORw0KGgo"));
+        assert!(
+            mock.requests()
+                .iter()
+                .any(|request| request.path == "/memes/needimage")
+        );
+    }
+
+    #[tokio::test]
+    async fn at_user_uses_avatar_as_image() {
+        let mock = start_mock().await;
+        let (_host, plugin) = loaded_plugin(&mock.base_url).await;
+        let mut test = connected_test();
+        test.push_reply(json!({
+            "status": "available",
+            "base64": STANDARD.encode(sample_png())
+        }));
+        let (raw, domain) = onebot_domain(
+            vec![
+                MessageSegment::text("表情 要图"),
+                MessageSegment::At {
+                    user_id: "789".to_string(),
+                },
+            ],
+            "表情 要图",
+        );
+
+        let images = run_meme(&test, &plugin, &raw, &domain).await;
+        assert_eq!(images.len(), 1);
+        let actions = test.actions();
+        let avatar = actions
+            .iter()
+            .find(|action| action["action"] == "read_user_avatar")
+            .expect("avatar request");
+        assert_eq!(avatar["params"]["identity"]["value"], "789");
+    }
+
+    #[tokio::test]
+    async fn image_operation_command_uses_current_image() {
+        let mock = start_mock().await;
+        let (_host, plugin) = loaded_plugin(&mock.base_url).await;
+        let test = TestBot::new().in_group(123);
+        let mut raw = group_event(123, 456, "水平翻转");
+        raw["route"] = json!({
+            "platform": "onebot",
+            "instance_id": "test-instance",
+            "bot_self_id": "10000"
+        });
+        raw["message"] = json!([
+            {"type": "image", "data": {"file": format!("base64://{}", STANDARD.encode(sample_png()))}}
+        ]);
+        let event = Event::new(&raw);
+        let data = MatchData::new("水平翻转".into()).with_args("".into());
+        test.call_command_with(&plugin, "水平翻转", &event, data)
+            .await
+            .unwrap();
+
+        let images = test.sent_messages();
+        assert_eq!(images.len(), 1);
+        assert!(
+            mock.requests()
+                .iter()
+                .any(|request| request.path == "/tools/image_operations/flip_horizontal")
+        );
+    }
+
+    #[tokio::test]
+    async fn reply_message_image_is_used() {
+        let mock = start_mock().await;
+        let (_host, plugin) = loaded_plugin(&mock.base_url).await;
+        let mut test = connected_test();
+        test.push_reply(json!({
+            "message": [{
+                "type": "image",
+                "data": {"file": format!("base64://{}", STANDARD.encode(sample_png()))}
+            }]
+        }));
+        let (raw, domain) = onebot_domain(
+            vec![
+                MessageSegment::Reply {
+                    message_id: "2".to_string(),
+                },
+                MessageSegment::text("表情 要图"),
+            ],
+            "表情 要图",
+        );
+
+        let images = run_meme(&test, &plugin, &raw, &domain).await;
+        assert_eq!(images.len(), 1);
+        assert!(
+            test.actions()
+                .iter()
+                .any(|action| action["action"] == "get_msg")
+        );
+    }
+}

@@ -1,0 +1,43 @@
+//! 插件配置声明。默认值与表单由 Nuono 根据这里的字段生成。
+
+use std::time::Duration;
+
+use nuono_plugin::{ConfigSchema, serde::Deserialize};
+
+#[derive(Debug, Clone, Deserialize, ConfigSchema)]
+#[serde(crate = "nuono_plugin::serde")]
+pub struct Config {
+    /// meme-generator-rs 服务地址，例如 http://127.0.0.1:2233
+    #[config(default = "http://127.0.0.1:2233")]
+    pub api_url: String,
+
+    /// 单次 API 请求超时（秒），生成图片通常比普通查询慢
+    #[config(default = 60, min = 5, max = 180)]
+    pub timeout_secs: i64,
+
+    /// 表情列表最多显示多少个关键词，完整列表用表情搜索查找
+    #[config(default = 60, min = 10, max = 200)]
+    pub list_limit: i64,
+
+    /// 本机服务不可达时，自动下载并启动官方 meme-generator release
+    #[config(default = true)]
+    pub auto_install: bool,
+
+    /// 图片不足模板要求时，自动用发送者头像补位
+    #[config(default = true)]
+    pub auto_avatar: bool,
+
+    /// 制作表情时的指令前缀；留空表示直接发送关键词或快捷指令
+    #[config(default = "")]
+    pub command_prefix: String,
+}
+
+impl Config {
+    pub fn timeout(&self) -> Duration {
+        Duration::from_secs(self.timeout_secs.clamp(5, 180) as u64)
+    }
+
+    pub fn list_limit(&self) -> usize {
+        self.list_limit.clamp(10, 200) as usize
+    }
+}
