@@ -7,9 +7,13 @@ use nuono_plugin::{ConfigSchema, serde::Deserialize};
 #[derive(Debug, Clone, Deserialize, ConfigSchema)]
 #[serde(crate = "nuono_plugin::serde")]
 pub struct Config {
-    /// meme-generator-rs 服务地址，例如 http://127.0.0.1:2233
+    /// meme-generator 服务地址；Python 版和 Rust 版都使用这个地址
     #[config(default = "http://127.0.0.1:2233")]
     pub api_url: String,
+
+    /// 后端类型：auto=自动探测，py=Python 版 meme-generator，rs=Rust 版
+    #[config(default = "auto")]
+    pub api_type: String,
 
     /// 单次 API 请求超时（秒），生成图片通常比普通查询慢
     #[config(default = 60, min = 5, max = 180)]
@@ -39,5 +43,13 @@ impl Config {
 
     pub fn list_limit(&self) -> usize {
         self.list_limit.clamp(10, 200) as usize
+    }
+
+    pub fn backend_type(&self) -> &str {
+        match self.api_type.trim().to_ascii_lowercase().as_str() {
+            "py" | "python" => "py",
+            "rs" | "rust" => "rs",
+            _ => "auto",
+        }
     }
 }

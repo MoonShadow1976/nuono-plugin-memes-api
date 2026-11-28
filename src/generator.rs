@@ -164,7 +164,8 @@ pub(crate) struct GeneratorManager {
 }
 
 pub(crate) async fn will_auto_install(context: &PluginContext, config: &Config) -> bool {
-    config.auto_install
+    config.backend_type() != "py"
+        && config.auto_install
         && local_endpoint(&config.api_url).is_some()
         && !probe(context, config).await
 }
@@ -174,7 +175,7 @@ pub(crate) async fn ensure(
     context: &PluginContext,
     config: &Config,
 ) -> Result<()> {
-    if !config.auto_install {
+    if !config.auto_install || config.backend_type() == "py" {
         return Ok(());
     }
     let Some((host, port)) = local_endpoint(&config.api_url) else {
@@ -238,10 +239,9 @@ async fn probe(context: &PluginContext, config: &Config) -> bool {
     let Ok(http) = build_http(context.http(), Duration::from_secs(2)) else {
         return false;
     };
-    let Ok(api) = MemeApi::new(&config.api_url, http) else {
-        return false;
-    };
-    api.version().await.is_ok()
+    MemeApi::detect(&config.api_url, http, config.backend_type())
+        .await
+        .is_ok()
 }
 
 async fn ensure_binary(context: &PluginContext, data_dir: &Path, asset: &Asset) -> Result<PathBuf> {

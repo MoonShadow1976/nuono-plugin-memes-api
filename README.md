@@ -1,12 +1,12 @@
 # nuono-plugin-memes-api
 
-Nuono 表情包制作插件，对接 [meme-generator-rs](https://github.com/MemeCrafters/meme-generator-rs) 的 HTTP API。表情数量、关键词、参数和素材全部由服务端提供，插件本身不内置表情资源。
+Nuono 表情包制作插件，对接 meme-generator 的 HTTP API，支持 Python 版与 Rust 版。表情数量、关键词、参数和素材全部由服务端提供，插件本身不内置表情资源。
 
 ## 安装与启动
 
 ### 自动安装（默认）
 
-当 api_url 指向本机、服务当前不可达且 auto_install 开启时，插件会自动：
+自动安装只用于 **Rust 版**。当 api_url 指向本机、Python/Rust 服务均不可达、api_type 不是 py 且 auto_install 开启时，插件会自动：
 
 1. 查询 GitHub 最新正式 Release，并下载对应平台的 meme-generator 二进制；API 不可用时回退 v0.2.3；
 2. 校验 SHA-256 后解压到插件数据目录；
@@ -14,24 +14,25 @@ Nuono 表情包制作插件，对接 [meme-generator-rs](https://github.com/Meme
 4. 以子进程启动 meme-generator，并等待 /meme/version 就绪；
 5. 插件禁用或卸载时停止该子进程。
 
-支持 Windows x86_64、Linux x86_64/aarch64、macOS x86_64/aarch64。自动安装会下载并执行第三方程序；不信任该来源时请关闭 auto_install，改为手动部署。
+支持 Windows x86_64、Linux x86_64/aarch64、macOS x86_64/aarch64。Python 版需自行部署，插件只负责调用。自动安装会下载并执行第三方程序；不信任该来源时请关闭 auto_install，改为手动部署。
 
 ### 手动或远程部署
 
-已有 meme-generator 服务时，把 api_url 改成服务地址并关闭 auto_install。默认地址为：
+已有 Python 或 Rust 版 meme-generator 服务时，把 api_url 改成服务地址并关闭 auto_install。默认地址为：
 
     http://127.0.0.1:2233
 
-服务部署方式见 meme-generator-rs 仓库。插件不要求服务与 Nuono 在同一台机器。
+服务部署方式见对应项目仓库。插件不要求服务与 Nuono 在同一台机器。
 
 ## 配置
 
 | 字段 | 默认值 | 说明 |
 | --- | --- | --- |
 | api_url | http://127.0.0.1:2233 | meme-generator 服务地址 |
+| api_type | auto | auto=自动探测；py=Python 版；rs=Rust 版 |
 | timeout_secs | 60 | 单次 API 请求超时，5-180 秒 |
 | list_limit | 60 | 表情列表最多显示多少个关键词 |
-| auto_install | true | 本机服务不可达时自动下载并启动 |
+| auto_install | true | 本机服务不可达时自动下载并启动 Rust 版（Python 版请手动部署） |
 | auto_avatar | true | 图片不足时用发送者头像补位 |
 | command_prefix | 空 | 制作表情的前缀；留空直接发关键词，设置“表情”后可发 表情爱丽丝说 |
 
@@ -42,13 +43,17 @@ Nuono 表情包制作插件，对接 [meme-generator-rs](https://github.com/Meme
 | 指令 | 说明 |
 | --- | --- |
 | 表情列表 | 服务端表情关键词 |
+| 表情用法 | 查看完整指令帮助 |
 | [前缀]<关键词/快捷指令> [选项] [文字] | 制作表情；前缀默认空，可设置“表情” |
 | 表情详情 <关键词> | 图片/文字数量、默认文字、标签 |
 | 表情搜索 <关键词> | 服务端搜索 |
 | 随机表情 [文字] | 按当前参数随机选择 |
 | 表情更新 | 刷新缓存并显示服务版本 |
+| 标签列表 | 查看标签、数量和禁用状态 |
+| 禁用标签 <标签> | 按标签禁用表情（bot_admin） |
+| 启用标签 <标签> | 恢复被标签禁用的表情（bot_admin） |
 
-多段文字用 | 或 ｜ 分隔。模板有默认文字时可以直接发送关键词。command_prefix 只影响制作表情，不影响列表、详情、搜索、更新和图片操作。
+多段文字用 | 或 ｜ 分隔。模板有默认文字时可以直接发送关键词。关键词/快捷指令与文字之间不强制空格，例如 测试你好 也能命中 测试。command_prefix 只影响制作表情，不影响列表、详情、搜索、标签管理和图片操作。
 
     表情列表
     摸 你好
@@ -71,9 +76,17 @@ Nuono 表情包制作插件，对接 [meme-generator-rs](https://github.com/Meme
 - 选项来自模板的 params.options，例如 --expression happy、-e happy、--circle、--circle=false。
 - 选项可以放在文字前或后；-- 之后的内容全部按文字处理。
 - 未知长选项、非法枚举值或越界数字会直接提示，不会把错误参数发给服务端。
-- 快捷指令（shortcut）是模板预置的别名/正则，例如 爱丽丝说、一直一直、低情商xx高情商xx；直接发送即可。
+- 快捷指令（shortcut）是模板预置的别名/正则，例如 爱丽丝说、一直一直、低情商xx高情商xx；直接发送即可。Python 版 shortcut 的 args 也会作为预置参数应用。
+- Python 版的 options 从 params_type.args_type.parser_options 归一化；Rust 版从 params.options 读取。
 - 快捷指令可以继续附带文字或选项，显式选项会覆盖快捷指令里的预设值。
 - 随机表情会按候选模板分别解析选项；快捷指令请直接使用对应关键词。
+
+### 标签禁用
+
+- 标签由后端 info 的 tags 提供；`标签列表` 可查看。
+- `禁用标签 文字` 会隐藏所有带该标签的表情，制作、列表、搜索、随机和详情都会拦截。
+- 状态保存在插件数据目录的 `disabled_tags.json`，重启后保留。
+- 禁用/启用标签命令需要 bot_admin 权限。
 
 ### 取图规则
 
@@ -81,13 +94,14 @@ Nuono 表情包制作插件，对接 [meme-generator-rs](https://github.com/Meme
 - OneBot 下回复一张图片消息时，会读取被回复消息里的图片。
 - @用户会尝试读取该用户头像作为图片。
 - 文本参数“自己”会替换为发送者头像。
+- 文字不足时，会把 @ 的用户或“自己”的名称作为文字兜底，再使用模板默认文字。
 - 图片数量不足且 auto_avatar 开启时，自动用发送者头像补位。
 - 补位后仍不足时提示实际需要多少张图片。
 - 图片或文字超过模板上限时只取前几张/前几段。
 
 ### 图片操作与 GIF
 
-发送 图片操作 查看全部命令。当前支持：
+发送 图片操作 查看全部命令。图片操作只支持 Rust 版后端；Python 版会提示切换后端。当前支持：
 
 | 指令 | 说明 |
 | --- | --- |
@@ -111,8 +125,11 @@ Nuono 表情包制作插件，对接 [meme-generator-rs](https://github.com/Meme
 - 读取回复图片目前只实现 OneBot；其他平台会走当前消息图片和头像补位。
 - @ 用户只读取头像，不读取对方发送的图片。
 - GIF 分解最多发送前 10 帧，完整结果未打包成 zip。
+- Python 版只支持生成，不支持图片操作/GIF 编辑。
 - 自动安装跟随最新正式 Release；GitHub API 不可用时回退 v0.2.3，可通过删除数据目录中的版本标记重新安装。
-- 缓存保存在内存中，重启宿主后重新拉取；修改配置会清空缓存。
+- 缓存保存在内存中，重启宿主后重新拉取；修改配置会清空后端和表情缓存。
+- 标签禁用状态持久化在插件数据目录。
+- QQ 官方私聊图片回复使用字符串 openid 目标，避免 `/v2/users/0/files`。
 
 ## 测试
 

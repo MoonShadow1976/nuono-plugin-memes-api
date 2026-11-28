@@ -39,12 +39,21 @@ struct OptionSpec<'a> {
 pub fn resolve<'a>(infos: &'a [MemeInfo], raw: &str) -> Result<Option<ResolvedMeme<'a>>, String> {
     if let Some(hit) = find_shortcut(infos, raw) {
         let parsed = parse_for_info(hit.info, &hit.rest)?;
+        let preset = if hit.shortcut.args.is_empty() {
+            ParsedMemeArgs {
+                texts: Vec::new(),
+                options: Value::Object(Map::new()),
+            }
+        } else {
+            parse_for_info(hit.info, &hit.shortcut.args.join(" "))?
+        };
         let mut texts = hit
             .shortcut
             .texts
             .iter()
             .map(|text| format_template(text, &hit.captures))
             .collect::<Vec<_>>();
+        texts.extend(preset.texts);
         texts.extend(parsed.texts);
 
         let mut options = match hit.shortcut.options.as_object() {
@@ -57,6 +66,11 @@ pub fn resolve<'a>(infos: &'a [MemeInfo], raw: &str) -> Result<Option<ResolvedMe
             }
             let _ = name;
         }
+        if let Some(preset) = preset.options.as_object() {
+            for (name, value) in preset {
+                options.insert(name.clone(), value.clone());
+            }
+        }
         if let Some(explicit) = parsed.options.as_object() {
             for (name, value) in explicit {
                 options.insert(name.clone(), value.clone());
@@ -66,6 +80,15 @@ pub fn resolve<'a>(infos: &'a [MemeInfo], raw: &str) -> Result<Option<ResolvedMe
             info: hit.info,
             texts,
             options: Value::Object(options),
+        }));
+    }
+
+    if let Some((info, _, rest)) = find_prefix_name(infos, raw) {
+        let parsed = parse_for_info(info, &rest)?;
+        return Ok(Some(ResolvedMeme {
+            info,
+            texts: parsed.texts,
+            options: parsed.options,
         }));
     }
 
@@ -152,6 +175,36 @@ pub fn parse_for_info(info: &MemeInfo, raw: &str) -> Result<ParsedMemeArgs, Stri
     })
 }
 
+fn find_prefix_name<'a>(
+    infos: &'a [MemeInfo],
+    raw: &str,
+) -> Option<(&'a MemeInfo, &'a str, String)> {
+    let raw = raw.trim_start();
+    let mut best: Option<(&MemeInfo, &str, usize)> = None;
+    for info in infos {
+        let names =
+            std::iter::once(info.key.as_str()).chain(info.keywords.iter().map(String::as_str));
+        for name in names {
+            if name.is_empty() {
+                continue;
+            }
+            let Some(head) = raw.get(..name.len()) else {
+                continue;
+            };
+            if !head.eq_ignore_ascii_case(name) {
+                continue;
+            }
+            if best
+                .as_ref()
+                .is_none_or(|(_, _, length)| name.len() > *length)
+            {
+                best = Some((info, name, name.len()));
+            }
+        }
+    }
+    best.map(|(info, name, length)| (info, name, raw[length..].trim_start().to_string()))
+}
+
 pub fn find_meme<'a>(infos: &'a [MemeInfo], query: &str) -> Option<&'a MemeInfo> {
     let query = query.trim();
     if query.is_empty() {
@@ -187,8 +240,20 @@ fn find_shortcut<'a>(infos: &'a [MemeInfo], raw: &str) -> Option<ShortcutHit<'a>
             if shortcut.pattern.is_empty() {
                 continue;
             }
-            let pattern = format!(r"^(?:{})(?:\s+|$)", shortcut.pattern);
-            let Ok(regex) = RegexBuilder::new(&pattern).case_insensitive(true).build() else {
+            let boundary_pattern = format!(r"^(?:{})(?:\s+|$)", shortcut.pattern);
+            let prefix_pattern = format!(r"^(?:{})", shortcut.pattern);
+            let regex = RegexBuilder::new(&boundary_pattern)
+                .case_insensitive(true)
+                .build()
+                .ok()
+                .filter(|regex| regex.is_match(raw))
+                .or_else(|| {
+                    RegexBuilder::new(&prefix_pattern)
+                        .case_insensitive(true)
+                        .build()
+                        .ok()
+                });
+            let Some(regex) = regex else {
                 continue;
             };
             let Some(captures) = regex.captures(raw) else {
@@ -397,6 +462,33 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(resolved.texts, vec!["我饿了", "我也饿了"]);
+    }
+
+    #[test]
+    fn matches_shortcut_and_keyword_without_space() {
+        let infos = vec![info()];
+        let resolved = resolve(&infos, "爱丽丝说你好").unwrap().unwrap();
+        assert_eq!(resolved.texts, vec!["你好"]);
+        assert_eq!(resolved.options["expression"], "happy");
+
+        let resolved = resolve(&infos, "测试你好").unwrap().unwrap();
+        assert_eq!(resolved.texts, vec!["你好"]);
+    }
+
+    #[test]
+    fn applies_python_shortcut_args() {
+        let mut item = info();
+        item.shortcuts.push(MemeShortcut {
+            pattern: "开心".into(),
+            humanized: Some("开心".into()),
+            texts: Vec::new(),
+            options: Value::Null,
+            args: vec!["--expression".into(), "happy".into()],
+        });
+        let infos = vec![item];
+        let resolved = resolve(&infos, "开心 你好").unwrap().unwrap();
+        assert_eq!(resolved.texts, vec!["你好"]);
+        assert_eq!(resolved.options["expression"], "happy");
     }
 
     #[test]

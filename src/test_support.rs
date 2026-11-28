@@ -99,6 +99,63 @@ pub(crate) async fn start_mock_with(meme_infos: Vec<Value>) -> MockApi {
     }
 }
 
+pub(crate) async fn start_python_mock() -> MockApi {
+    let state = MockState {
+        requests: Arc::new(Mutex::new(Vec::new())),
+        infos: Arc::new(Vec::new()),
+        image: Arc::new(sample_png()),
+    };
+    let app = Router::new()
+        .route("/memes/keys", get(python_keys))
+        .route("/memes/pytest/info", get(python_info))
+        .route("/memes/pytest/", post(python_generate))
+        .with_state(state.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    MockApi {
+        base_url: format!("http://{address}"),
+        state,
+    }
+}
+
+async fn python_keys() -> Json<Value> {
+    Json(json!(["pytest"]))
+}
+
+async fn python_info() -> Json<Value> {
+    Json(json!({
+        "key": "pytest",
+        "params_type": {
+            "min_images": 0,
+            "max_images": 1,
+            "min_texts": 0,
+            "max_texts": 2,
+            "default_texts": ["默认"],
+            "args_type": {
+                "args_model": {
+                    "properties": {
+                        "mood": {"type": "string", "enum": ["normal", "happy"], "description": "情绪"}
+                    }
+                },
+                "parser_options": [
+                    {"names": ["--mood"], "dest": "mood", "default": "normal", "help_text": "测试选项"}
+                ]
+            }
+        },
+        "keywords": ["测测"],
+        "shortcuts": [{"humanized": "开心测", "args": ["--mood", "happy"]}],
+        "tags": ["文字"]
+    }))
+}
+
+async fn python_generate(State(state): State<MockState>) -> Response {
+    state.record("POST", "/memes/pytest/", None);
+    ([(CONTENT_TYPE, "image/png")], state.image.as_ref().clone()).into_response()
+}
+
 pub(crate) fn default_infos() -> Vec<Value> {
     vec![test_info(), need_image_info()]
 }
