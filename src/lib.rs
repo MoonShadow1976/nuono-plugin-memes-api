@@ -2398,6 +2398,11 @@ mod tests {
     }
 
     #[test]
+    fn lucielle_asset_is_valid() {
+        assert!(image::load_from_memory(LUCIELLE_PNG).is_ok());
+    }
+
+    #[test]
     fn config_declaration_is_valid() {
         nuono_plugin::config_validation::validate_config_fields(&Config::get_schema()).unwrap();
         let config = Config::from_value(&json!({})).unwrap();
