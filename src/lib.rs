@@ -98,6 +98,8 @@ const RESERVED_COMMANDS: &[&str] = &[
     "旋转",
     "缩放",
     "裁剪",
+    "灰度",
+    "灰度化",
     "灰度图",
     "黑白",
     "反相",
@@ -109,6 +111,10 @@ const RESERVED_COMMANDS: &[&str] = &[
     "gif倒放",
     "倒放",
     "gif变速",
+    "字符化",
+    "字符画",
+    "转字符",
+    "ascii画",
 ];
 
 #[derive(Default)]
@@ -2953,6 +2959,20 @@ mod tests {
         let raw = group_event(123, 456, "表情列表");
         let response = plugin.on_event(&Event::new(&raw)).await.unwrap();
         assert!(matches!(response, PluginResponse::Continue));
+    }
+
+    #[tokio::test]
+    async fn reserved_image_commands_are_not_stolen() {
+        let mock = start_mock().await;
+        let (_host, plugin) = loaded_plugin(&mock.base_url).await;
+        for command in ["灰度", "灰度化", "字符化", "字符画"] {
+            let raw = group_event(123, 456, command);
+            let response = plugin.on_event(&Event::new(&raw)).await.unwrap();
+            assert!(
+                matches!(response, PluginResponse::Continue),
+                "{command} 不应被直接绘制处理器拦截"
+            );
+        }
     }
 
     #[test]
