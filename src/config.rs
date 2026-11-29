@@ -19,10 +19,6 @@ pub struct Config {
     #[config(default = 60, min = 5, max = 180)]
     pub timeout_secs: i64,
 
-    /// 表情列表最多显示多少个关键词，完整列表用表情搜索查找
-    #[config(default = 60, min = 10, max = 200)]
-    pub list_limit: i64,
-
     /// 本机服务不可达时，自动下载并启动官方 meme-generator release
     #[config(default = true)]
     pub auto_install: bool,
@@ -39,10 +35,6 @@ pub struct Config {
 impl Config {
     pub fn timeout(&self) -> Duration {
         Duration::from_secs(self.timeout_secs.clamp(5, 180) as u64)
-    }
-
-    pub fn list_limit(&self) -> usize {
-        self.list_limit.clamp(10, 200) as usize
     }
 
     pub fn backend_type(&self) -> &str {

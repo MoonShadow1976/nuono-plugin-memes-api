@@ -36,7 +36,7 @@ const HELP: &str = "表情包制作（meme-generator API）
 图片不足时自动用发送者头像补位；文字不足时使用模板默认文字。
 后端：api_type 支持 auto / py / rs；Python 与 Rust 版 meme-generator 均可，图片操作仅 Rust 版支持。
 发送「表情列表」绘制全部表情总览；「表情帮助」绘制本帮助图；「表情搜索 <词>」查找；「表情详情 <关键词>」查看选项和快捷指令。
-「标签列表」查看标签；管理员可用「禁用标签 <标签>」「启用标签 <标签>」按标签禁用表情。
+「标签列表」绘制标签总览；「禁用标签 <标签>」「启用标签 <标签>」按标签禁用；「禁用表情 <名称>」「启用表情 <名称>」单独禁用。
 发送「图片操作」查看翻转、缩放、裁剪、拼接和 GIF 编辑。";
 
 const RESERVED_COMMANDS: &[&str] = &[
@@ -60,6 +60,10 @@ const RESERVED_COMMANDS: &[&str] = &[
     "表情更新",
     "刷新表情",
     "禁用标签",
+    "禁用表情",
+    "禁用单个表情",
+    "启用表情",
+    "启用单个表情",
     "关闭标签",
     "启用标签",
     "开启标签",
@@ -110,12 +114,18 @@ struct MemesState {
 struct TagSettings {
     #[serde(default)]
     disabled: Vec<String>,
+    #[serde(default)]
+    disabled_keys: Vec<String>,
 }
 
 impl TagSettings {
     fn is_disabled(&self, tag: &str) -> bool {
         let tag = tag.trim().to_lowercase();
         self.disabled.iter().any(|item| item == &tag)
+    }
+
+    fn is_key_disabled(&self, key: &str) -> bool {
+        self.disabled_keys.iter().any(|item| item == key)
     }
 }
 
@@ -298,15 +308,21 @@ async fn list_templates(
                 .filter(|tag| settings.is_disabled(tag))
                 .cloned()
                 .collect::<Vec<_>>();
+            let key_blocked = settings.is_key_disabled(&info.key);
+            let reason = if key_blocked && blocked_tags.is_empty() {
+                "单独禁用".to_string()
+            } else if key_blocked {
+                format!("单独禁用；标签：{}", blocked_tags.join("、"))
+            } else if !blocked_tags.is_empty() {
+                format!("标签：{}", blocked_tags.join("、"))
+            } else {
+                String::new()
+            };
             render::MemeListItem {
                 label: first_keyword(info),
                 key: info.key.clone(),
-                disabled: !blocked_tags.is_empty(),
-                reason: if blocked_tags.is_empty() {
-                    String::new()
-                } else {
-                    format!("标签：{}", blocked_tags.join("、"))
-                },
+                disabled: key_blocked || !blocked_tags.is_empty(),
+                reason,
             }
         })
         .collect::<Vec<_>>();
@@ -362,14 +378,25 @@ async fn template_detail(
         .await?;
         return Ok(());
     };
-    let blocked = {
+    let (key_blocked, blocked) = {
         let settings = lock_read(&state.tags);
-        info.tags
-            .iter()
-            .filter(|tag| settings.is_disabled(tag))
-            .cloned()
-            .collect::<Vec<_>>()
+        (
+            settings.is_key_disabled(&info.key),
+            info.tags
+                .iter()
+                .filter(|tag| settings.is_disabled(tag))
+                .cloned()
+                .collect::<Vec<_>>(),
+        )
     };
+    if key_blocked {
+        bot.send(format!(
+            "表情 {} 已被单独禁用。管理员可发送「启用表情 {}」恢复。",
+            info.key, info.key
+        ))
+        .await?;
+        return Ok(());
+    }
     if !blocked.is_empty() {
         bot.send(format!(
             "表情 {} 已被标签「{}」禁用。管理员可发送「启用标签 {}」恢复。",
@@ -416,8 +443,8 @@ async fn template_detail(
             .collect::<Vec<_>>()
             .join("、")
     };
-    let text = format!(
-        "{}（{}）
+    let mut text = format!(
+        "{}（{}
 关键词：{}
 标签：{}
 图片：{}
@@ -440,7 +467,56 @@ async fn template_detail(
         shortcuts,
         first_keyword(info),
     );
+    let mut preview = None;
+    let mut preview_error = None;
+    match resolve_backend(state, &context, &config).await {
+        Ok(backend) => match build_api(&context, &config, backend) {
+            Ok(api) => {
+                let image_count = if info.params.max_images == 0 {
+                    0
+                } else {
+                    info.params.min_images.max(1).min(info.params.max_images)
+                };
+                let mut preview_texts = info.params.default_texts.clone();
+                while preview_texts.len() < info.params.min_texts {
+                    preview_texts.push("示例文字".to_string());
+                }
+                preview_texts.truncate(info.params.max_texts);
+                let blank = match render::blank_png(512, 512) {
+                    Ok(blank) => blank,
+                    Err(error) => {
+                        preview_error = Some(error.to_string());
+                        Vec::new()
+                    }
+                };
+                if !blank.is_empty() {
+                    let images = (0..image_count)
+                        .map(|_| ImageInput {
+                            name: "image".to_string(),
+                            data: blank.clone(),
+                        })
+                        .collect::<Vec<_>>();
+                    match api
+                        .generate(&info.key, &preview_texts, &images, &json!({}), &[])
+                        .await
+                    {
+                        Ok(png) => preview = Some(png),
+                        Err(error) => preview_error = Some(error.user_message(&config.api_url)),
+                    }
+                }
+            }
+            Err(error) => preview_error = Some(error.user_message(&config.api_url)),
+        },
+        Err(error) => preview_error = Some(error.user_message(&config.api_url)),
+    }
+    if let Some(error) = preview_error {
+        tracing::warn!(error = %error, key = %info.key, "生成表情详情示意图失败");
+        text.push_str(&format!("\n\n示意图生成失败：{error}"));
+    }
     bot.send(text).await?;
+    if let Some(png) = preview {
+        bot.send_image(png).await?;
+    }
     Ok(())
 }
 
@@ -471,19 +547,26 @@ fn describe_option(option: &api::MemeOption) -> String {
     format!("{flag}{kind}{default}{description}")
 }
 
+fn can_manage_tags(event: &Event<'_>) -> bool {
+    event.group_id().is_none() || matches!(event.sender_role(), "owner" | "admin")
+}
+
 #[nuono_command(
     pattern = "禁用标签",
     aliases = ["关闭标签"],
-    permission = "bot_admin",
     description = "按标签禁用一批表情",
     usage = "禁用标签 <标签1,标签2>"
 )]
 async fn disable_tags(
     bot: &Bot,
-    _event: &Event<'_>,
+    event: &Event<'_>,
     data: MatchData,
     state: &MemesState,
 ) -> Result<()> {
+    if !can_manage_tags(event) {
+        bot.send("仅群管理员或私聊用户可以管理标签。").await?;
+        return Ok(());
+    }
     let Some((context, config)) = ready(bot, state).await? else {
         return Ok(());
     };
@@ -555,16 +638,19 @@ async fn disable_tags(
 #[nuono_command(
     pattern = "启用标签",
     aliases = ["开启标签"],
-    permission = "bot_admin",
     description = "恢复被标签禁用的表情",
     usage = "启用标签 <标签1,标签2>"
 )]
 async fn enable_tags(
     bot: &Bot,
-    _event: &Event<'_>,
+    event: &Event<'_>,
     data: MatchData,
     state: &MemesState,
 ) -> Result<()> {
+    if !can_manage_tags(event) {
+        bot.send("仅群管理员或私聊用户可以管理标签。").await?;
+        return Ok(());
+    }
     let Some((context, _config)) = ready(bot, state).await? else {
         return Ok(());
     };
@@ -596,6 +682,121 @@ async fn enable_tags(
 }
 
 #[nuono_command(
+    pattern = "禁用表情",
+    aliases = ["禁用单个表情"],
+    description = "禁用单个表情",
+    usage = "禁用表情 <名称>"
+)]
+async fn disable_meme(
+    bot: &Bot,
+    event: &Event<'_>,
+    data: MatchData,
+    state: &MemesState,
+) -> Result<()> {
+    if !can_manage_tags(event) {
+        bot.send("仅群管理员或私聊用户可以管理表情。").await?;
+        return Ok(());
+    }
+    let query = data.args.trim();
+    if query.is_empty() {
+        bot.send("用法：禁用表情 <表情名称>").await?;
+        return Ok(());
+    }
+    let Some((context, config)) = ready(bot, state).await? else {
+        return Ok(());
+    };
+    let infos = match load_infos(state, &context, &config).await {
+        Ok(infos) => infos,
+        Err(error) => {
+            reply_api_error(bot, &config, &error).await?;
+            return Ok(());
+        }
+    };
+    let Some(info) = args::find_meme(
+        infos.as_slice(),
+        query.trim_matches(|character| matches!(character, '<' | '>' | '《' | '》')),
+    ) else {
+        bot.send(format!("未找到表情「{query}」。")).await?;
+        return Ok(());
+    };
+    let key = info.key.clone();
+    let mut changed = false;
+    {
+        let mut settings = lock_write(&state.tags);
+        if !settings.disabled_keys.contains(&key) {
+            settings.disabled_keys.push(key.clone());
+            settings.disabled_keys.sort();
+            changed = true;
+        }
+    }
+    if !changed {
+        bot.send(format!("表情 {key} 已经是禁用状态。")).await?;
+        return Ok(());
+    }
+    save_tag_settings(state, &context).await?;
+    bot.send(format!("已禁用表情：{}（{key}）。", first_keyword(info)))
+        .await?;
+    Ok(())
+}
+
+#[nuono_command(
+    pattern = "启用表情",
+    aliases = ["启用单个表情"],
+    description = "恢复单个被禁用的表情",
+    usage = "启用表情 <名称>"
+)]
+async fn enable_meme(
+    bot: &Bot,
+    event: &Event<'_>,
+    data: MatchData,
+    state: &MemesState,
+) -> Result<()> {
+    if !can_manage_tags(event) {
+        bot.send("仅群管理员或私聊用户可以管理表情。").await?;
+        return Ok(());
+    }
+    let query = data.args.trim();
+    if query.is_empty() {
+        bot.send("用法：启用表情 <表情名称>").await?;
+        return Ok(());
+    }
+    let Some((context, config)) = ready(bot, state).await? else {
+        return Ok(());
+    };
+    let infos = match load_infos(state, &context, &config).await {
+        Ok(infos) => infos,
+        Err(error) => {
+            reply_api_error(bot, &config, &error).await?;
+            return Ok(());
+        }
+    };
+    let Some(info) = args::find_meme(
+        infos.as_slice(),
+        query.trim_matches(|character| matches!(character, '<' | '>' | '《' | '》')),
+    ) else {
+        bot.send(format!("未找到表情「{query}」。")).await?;
+        return Ok(());
+    };
+    let key = info.key.clone();
+    let mut changed = false;
+    {
+        let mut settings = lock_write(&state.tags);
+        if let Some(index) = settings.disabled_keys.iter().position(|item| item == &key) {
+            settings.disabled_keys.remove(index);
+            changed = true;
+        }
+    }
+    if !changed {
+        bot.send(format!("表情 {key} 没有被单独禁用。")).await?;
+        return Ok(());
+    }
+    save_tag_settings(state, &context).await?;
+    bot.send(format!("已启用表情：{}（{key}）。", first_keyword(info)))
+        .await?;
+    Ok(())
+}
+
+#[nuono_command(
     pattern = "标签列表",
     aliases = ["标签禁用列表"],
     description = "查看表情标签及禁用状态",
@@ -617,48 +818,79 @@ async fn list_tags(
             return Ok(());
         }
     };
-    let mut counts = std::collections::BTreeMap::<String, usize>::new();
+    let settings = lock_read(&state.tags).clone();
+    let available_keys = visible_infos(state, infos.as_slice())
+        .into_iter()
+        .map(|info| info.key)
+        .collect::<std::collections::HashSet<_>>();
+    let mut totals = std::collections::BTreeMap::<String, usize>::new();
+    let mut available = std::collections::BTreeMap::<String, usize>::new();
     for info in infos.iter() {
         for tag in &info.tags {
-            *counts.entry(tag.clone()).or_default() += 1;
+            *totals.entry(tag.clone()).or_default() += 1;
+            if available_keys.contains(&info.key) {
+                *available.entry(tag.clone()).or_default() += 1;
+            }
         }
     }
-    if counts.is_empty() {
+    if totals.is_empty() {
         bot.send("当前后端表情没有标签。").await?;
         return Ok(());
     }
-    let settings = lock_read(&state.tags).clone();
-    let mut lines = Vec::new();
-    for (tag, count) in counts.iter().take(config.list_limit()) {
-        let state_text = if settings.is_disabled(tag) {
-            "已禁用"
-        } else {
-            "可用"
-        };
-        lines.push(format!("{tag}（{count}）[{state_text}]"));
+    let items = totals
+        .iter()
+        .map(|(tag, total)| {
+            let disabled = settings.is_disabled(tag);
+            render::TagListItem {
+                label: tag.clone(),
+                count: if disabled {
+                    *total
+                } else {
+                    available.get(tag).copied().unwrap_or(0)
+                },
+                disabled,
+            }
+        })
+        .collect::<Vec<_>>();
+    match render::render_tag_list_png(&items) {
+        Ok(png) => bot.send_image(png).await?,
+        Err(error) => {
+            tracing::warn!(error = %error, "渲染标签总览失败");
+            let mut lines = items
+                .iter()
+                .map(|item| {
+                    format!(
+                        "{}（{}）[{}]",
+                        item.label,
+                        item.count,
+                        if item.disabled { "禁用" } else { "可用" }
+                    )
+                })
+                .collect::<Vec<_>>();
+            lines.sort();
+            bot.send(format!(
+                "标签总览：\n{}\n\n禁用标签 / 启用标签 管理标签；禁用表情 / 启用表情 管理单个表情。",
+                lines.join("\n")
+            ))
+            .await?;
+        }
     }
-    let tail = if counts.len() > config.list_limit() {
-        format!(
-            "\n……共 {} 个标签，仅显示前 {} 个。",
-            counts.len(),
-            config.list_limit()
-        )
-    } else {
-        String::new()
-    };
-    bot.send(format!(
-        "表情标签（禁用 {} 个）：\n{}{tail}\n\n管理员可用「禁用标签 <标签>」「启用标签 <标签>」调整。",
-        settings.disabled.len(),
-        lines.join("\n")
-    ))
-    .await?;
     Ok(())
 }
 
 fn parse_tags(raw: &str) -> Vec<String> {
     let mut tags = Vec::new();
     for part in raw.split([',', '，', '、', ';', '；', ' ', '\t', '\n']) {
-        let tag = part.trim().to_lowercase();
+        let tag = part
+            .trim()
+            .trim_matches(|character| {
+                matches!(
+                    character,
+                    '<' | '>' | '《' | '》' | '「' | '」' | '【' | '】'
+                )
+            })
+            .trim()
+            .to_lowercase();
         if !tag.is_empty() && !tags.contains(&tag) {
             tags.push(tag);
         }
@@ -1709,7 +1941,10 @@ fn visible_infos(state: &MemesState, infos: &[MemeInfo]) -> Vec<MemeInfo> {
     let settings = lock_read(&state.tags);
     infos
         .iter()
-        .filter(|info| !info.tags.iter().any(|tag| settings.is_disabled(tag)))
+        .filter(|info| {
+            !settings.is_key_disabled(&info.key)
+                && !info.tags.iter().any(|tag| settings.is_disabled(tag))
+        })
         .cloned()
         .collect()
 }
@@ -1760,7 +1995,7 @@ fn command_boundary(rest: &str) -> bool {
         character.is_whitespace()
             || matches!(
                 character,
-                '，' | '。' | '、' | ',' | '.' | '!' | '?' | ':' | ';'
+                '，' | '。' | '、' | ',' | '.' | '!' | '?' | ':' | ';' | '<' | '《' | '「' | '【'
             )
     })
 }
@@ -2057,6 +2292,29 @@ mod tests {
             .unwrap();
     }
 
+    async fn call_private_with_args(
+        test: &TestBot,
+        plugin: &Memes,
+        command: &str,
+        args: &str,
+        raw_text: &str,
+    ) {
+        let raw = json!({
+            "post_type": "message",
+            "message_type": "private",
+            "user_id": 456,
+            "self_id": 10000,
+            "raw_message": raw_text,
+            "message": [{"type": "text", "data": {"text": raw_text}}],
+            "sender": {"user_id": 456, "nickname": "tester"}
+        });
+        let event = Event::new(&raw);
+        let data = MatchData::new(command.to_string()).with_args(args.to_string());
+        test.call_command_with(plugin, command, &event, data)
+            .await
+            .unwrap();
+    }
+
     async fn call_make(test: &TestBot, plugin: &Memes, args: &str, raw_text: &str) -> Vec<String> {
         let raw = group_event(123, 456, raw_text);
         let event = Event::new(&raw);
@@ -2080,6 +2338,9 @@ mod tests {
         test.sent_messages()
             .iter()
             .map(|message| nuono_plugin::serde_json::to_string(message).unwrap())
+            .filter(|message| {
+                message.contains("base64://") || message.contains("\"type\":\"image\"")
+            })
             .collect()
     }
 
@@ -2149,7 +2410,6 @@ mod tests {
         let config = Config::from_value(&json!({})).unwrap();
         assert_eq!(config.api_url, "http://127.0.0.1:2233");
         assert_eq!(config.timeout_secs, 60);
-        assert_eq!(config.list_limit, 60);
         assert_eq!(config.api_type, "auto");
         assert_eq!(config.command_prefix, "");
     }
@@ -2182,17 +2442,13 @@ mod tests {
     async fn disables_and_enables_memes_by_tag() {
         let mock = start_mock().await;
         let (_host, plugin) = loaded_plugin(&mock.base_url).await;
-        let test = TestBot::new().in_group(123);
+        let test = TestBot::new().in_private(456);
 
-        call_with_args(&test, &plugin, "标签列表", "", "标签列表").await;
-        assert!(
-            test.sent_texts()
-                .iter()
-                .any(|text| text.contains("文字") && text.contains("[可用]"))
-        );
+        call_private_with_args(&test, &plugin, "标签列表", "", "标签列表").await;
+        assert_eq!(image_messages(&test).len(), 1);
 
         test.clear();
-        call_with_args(&test, &plugin, "禁用标签", "文字", "禁用标签 文字").await;
+        call_private_with_args(&test, &plugin, "禁用标签", "文字", "禁用标签 文字").await;
         assert!(
             test.sent_texts()
                 .iter()
@@ -2200,18 +2456,43 @@ mod tests {
         );
 
         test.clear();
-        call_with_args(&test, &plugin, "表情列表", "", "表情列表").await;
+        call_private_with_args(&test, &plugin, "表情列表", "", "表情列表").await;
         assert_eq!(image_messages(&test).len(), 1);
 
         let payloads = call_make(&test, &plugin, "测试 上句", "测试 上句").await;
         assert!(payloads.is_empty());
 
         test.clear();
-        call_with_args(&test, &plugin, "启用标签", "文字", "启用标签 文字").await;
+        call_private_with_args(&test, &plugin, "启用标签", "文字", "启用标签 文字").await;
         assert!(
             test.sent_texts()
                 .iter()
                 .any(|text| text.contains("已启用标签"))
+        );
+    }
+
+    #[tokio::test]
+    async fn disables_and_enables_single_meme() {
+        let mock = start_mock().await;
+        let (_host, plugin) = loaded_plugin(&mock.base_url).await;
+        let test = TestBot::new().in_private(456);
+
+        call_private_with_args(&test, &plugin, "禁用表情", "测试", "禁用表情 测试").await;
+        assert!(
+            test.sent_texts()
+                .iter()
+                .any(|text| text.contains("已禁用表情"))
+        );
+
+        let payloads = call_make(&test, &plugin, "测试 上句", "测试 上句").await;
+        assert!(payloads.is_empty());
+
+        test.clear();
+        call_private_with_args(&test, &plugin, "启用表情", "测试", "启用表情 测试").await;
+        assert!(
+            test.sent_texts()
+                .iter()
+                .any(|text| text.contains("已启用表情"))
         );
     }
 
@@ -2333,6 +2614,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn detail_sends_preview_image() {
+        let mock = start_mock().await;
+        let (_host, plugin) = loaded_plugin(&mock.base_url).await;
+        let test = TestBot::new().in_group(123);
+        call_with_args(&test, &plugin, "表情详情", "要图", "表情详情 要图").await;
+        assert!(
+            test.sent_texts()
+                .iter()
+                .any(|text| text.contains("要图") && text.contains("图片：1 张"))
+        );
+        assert_eq!(image_messages(&test).len(), 1);
+    }
+
+    #[tokio::test]
     async fn reports_missing_image_without_calling_generate() {
         let mock = start_mock().await;
         let (_host, plugin) = loaded_plugin(&mock.base_url).await;
@@ -2424,8 +2719,12 @@ mod tests {
         );
         assert!(strip_command_prefix("爱丽丝说", "表情").is_none());
         assert!(is_reserved_command("表情列表"));
+        assert!(is_reserved_command("禁用标签 <米哈游>"));
+        assert!(is_reserved_command("禁用标签<米哈游>"));
         assert!(is_reserved_command("图片操作"));
         assert!(!is_reserved_command("表情列表页"));
+        assert_eq!(parse_tags("<米哈游>"), vec!["米哈游"]);
+        assert_eq!(parse_tags("米哈游, 原神"), vec!["米哈游", "原神"]);
     }
 
     #[tokio::test]

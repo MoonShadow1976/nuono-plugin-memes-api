@@ -562,7 +562,7 @@ impl MemeApi {
         })
     }
 
-    /// 按配置探测后端；auto 先试 Python，再试 Rust。
+    /// 按配置探测后端；auto 优先 Rust（图片操作能力完整），Rust 不可用时回退 Python。
     pub async fn detect(
         base_url: &str,
         http: PluginHttpClient,
@@ -573,12 +573,12 @@ impl MemeApi {
         match api_type.as_str() {
             "py" | "python" => api.probe_python().await,
             "rs" | "rust" => api.probe_rust().await,
-            _ => match api.probe_python().await {
+            _ => match api.probe_rust().await {
                 Ok(backend) => Ok(backend),
-                Err(python_error) => match api.probe_rust().await {
+                Err(rust_error) => match api.probe_python().await {
                     Ok(backend) => Ok(backend),
-                    Err(rust_error) => Err(ApiError::Unavailable(format!(
-                        "未发现 Python 或 Rust 后端（Python: {python_error}; Rust: {rust_error}）"
+                    Err(python_error) => Err(ApiError::Unavailable(format!(
+                        "未发现 Rust 或 Python 后端（Rust: {rust_error}; Python: {python_error}）"
                     ))),
                 },
             },

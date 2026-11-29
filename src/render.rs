@@ -138,39 +138,13 @@ fn draw_text(image: &mut RgbaImage, x: i32, y: i32, text: &str, size: f32, color
     }
 }
 
-fn draw_lines(
-    image: &mut RgbaImage,
-    x: i32,
-    mut y: i32,
-    lines: &[String],
-    size: f32,
-    color: [u8; 4],
-) -> i32 {
-    let height = line_height(size);
-    for line in lines {
-        draw_text(image, x, y, line, size, color);
-        y += height;
-    }
-    y
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_wrapped(
-    image: &mut RgbaImage,
-    x: i32,
-    y: i32,
-    text: &str,
-    size: f32,
-    color: [u8; 4],
-    max_width: i32,
-    max_lines: usize,
-) -> i32 {
-    let mut lines = wrap_text(text, size, max_width);
-    lines.truncate(max_lines);
-    if lines.is_empty() {
-        return y;
-    }
-    draw_lines(image, x, y, &lines, size, color)
+/// 生成一张白色空白 PNG，用于表情详情示意图。
+pub fn blank_png(width: u32, height: u32) -> Result<Vec<u8>> {
+    encode(RgbaImage::from_pixel(
+        width.max(1),
+        height.max(1),
+        Rgba([255, 255, 255, 255]),
+    ))
 }
 
 fn encode(image: RgbaImage) -> Result<Vec<u8>> {
@@ -191,7 +165,10 @@ fn sections() -> Vec<(&'static str, Vec<(&'static str, &'static str)>)> {
             vec![
                 ("表情列表", "绘制全部表情总览图，完整显示可用和标签禁用"),
                 ("表情帮助 / 插件帮助", "绘制本帮助图"),
-                ("表情详情 <名称>", "查看图片/文字数量、选项和快捷指令"),
+                (
+                    "表情详情 <名称>",
+                    "查看参数、快捷指令，并附空白图生成的示意图",
+                ),
                 ("表情搜索 <关键词>", "按关键词或标签搜索"),
                 ("标签列表", "查看标签、数量和禁用状态"),
             ],
@@ -217,14 +194,16 @@ fn sections() -> Vec<(&'static str, Vec<(&'static str, &'static str)>)> {
             ],
         ),
         (
-            "标签管理（bot_admin）",
+            "标签管理（私聊 / 群管理员）",
             vec![
                 (
                     "禁用标签 <标签1,标签2>",
                     "按标签禁用一批表情，制作/列表/搜索/随机全部生效",
                 ),
                 ("启用标签 <标签1,标签2>", "恢复被标签禁用的表情"),
-                ("标签列表", "查看标签和当前状态"),
+                ("标签列表", "绘制标签总览图，按可用数量排序"),
+                ("禁用表情 <名称>", "单独禁用某一个表情"),
+                ("启用表情 <名称>", "恢复被单独禁用的表情"),
             ],
         ),
         (
@@ -257,82 +236,249 @@ pub fn render_help_png(prefix: &str) -> Result<Vec<u8>> {
         prefix.to_string()
     };
     let sections = sections();
-    let content_width = WIDTH as i32 - PAD * 2;
-    let mut height = PAD + 34 + line_height(56.0) + 16 + line_height(22.0) + 22;
+    let left = 120;
+    let content_width = 960;
+    let command_width = 410;
+    let description_x = left + command_width + 30;
+    let description_width = content_width - command_width - 30;
+    let mut height = left + 34 + line_height(56.0) + 16 + line_height(22.0) + 22;
     for (_, items) in &sections {
         height += line_height(28.0) + 12;
-        for (_command, description) in items {
-            height += line_height(21.0);
+        for (command, description) in items {
+            let command_lines = wrap_text(command, 20.0, command_width).len().min(2) as i32;
+            let description_lines =
+                wrap_text(description, 17.0, description_width).len().min(3) as i32;
             height +=
-                wrap_text(description, 17.0, content_width - 18).len() as i32 * line_height(17.0);
-            height += 12;
+                (command_lines * line_height(20.0)).max(description_lines * line_height(17.0)) + 14;
         }
         height += 22;
     }
-    height += PAD + 52;
+    height += left + 52;
     height = height.max(640);
 
     let mut image = RgbaImage::from_pixel(WIDTH, height as u32, Rgba(BG));
-    let mut y = PAD;
-    draw_text(&mut image, PAD, y, "MEMES API", 15.0, GOLD);
+    let mut y = left;
+    draw_text(&mut image, left, y, "MEMES API", 15.0, GOLD);
     y += 30;
-    draw_text(&mut image, PAD, y, "表情包帮助", 54.0, TEXT);
+    draw_text(&mut image, left, y, "表情包帮助", 54.0, TEXT);
     y += line_height(56.0) + 6;
     draw_text(
         &mut image,
-        PAD,
+        left,
         y,
         &format!("前缀  {prefix_label}    ·    Python / Rust 双后端"),
         22.0,
         MUTED,
     );
     y += line_height(22.0) + 18;
-    hairline(&mut image, PAD, y, content_width, HAIRLINE);
+    hairline(&mut image, left, y, content_width, HAIRLINE);
     y += 22;
 
     for (index, (title, items)) in sections.iter().enumerate() {
         draw_text(
             &mut image,
-            PAD,
+            left,
             y,
             &format!("{:02}  {title}", index + 1),
             28.0,
             TEXT,
         );
         y += line_height(28.0) + 8;
-        hairline(&mut image, PAD, y, content_width, HAIRLINE_SOFT);
+        hairline(&mut image, left, y, content_width, HAIRLINE_SOFT);
         y += 16;
         for (command, description) in items {
-            draw_text(&mut image, PAD, y, command, 21.0, TEXT);
-            y += line_height(21.0);
-            y = draw_wrapped(
-                &mut image,
-                PAD + 18,
-                y,
-                description,
-                17.0,
-                MUTED,
-                content_width - 18,
-                3,
-            );
-            y += 9;
+            let command_lines = wrap_text(command, 20.0, command_width);
+            let mut command_y = y;
+            for line in command_lines.iter().take(2) {
+                draw_text(&mut image, left, command_y, line, 20.0, TEXT);
+                command_y += line_height(20.0);
+            }
+            let description_lines = wrap_text(description, 17.0, description_width);
+            let mut description_y = y;
+            for line in description_lines.iter().take(3) {
+                draw_text(&mut image, description_x, description_y, line, 17.0, MUTED);
+                description_y += line_height(17.0);
+            }
+            y = command_y.max(description_y).max(y + line_height(20.0)) + 12;
         }
         y += 18;
     }
     let footer_y = y + 8;
-    hairline(&mut image, PAD, footer_y, content_width, HAIRLINE);
+    hairline(&mut image, left, footer_y, content_width, HAIRLINE);
     draw_text(
         &mut image,
-        PAD,
+        left,
         footer_y + 20,
         "表情列表看全部表情 · 标签列表看标签 · 图片操作看图片工具",
         15.0,
         DIMMED,
     );
-    let final_height = (footer_y + 20 + line_height(15.0) + PAD).max(640) as u32;
+    let final_height = (footer_y + 20 + line_height(15.0) + left).max(640) as u32;
     let cropped =
         image::imageops::crop_imm(&image, 0, 0, WIDTH, final_height.min(image.height())).to_image();
     encode(cropped)
+}
+
+#[derive(Debug, Clone)]
+pub struct TagListItem {
+    pub label: String,
+    pub count: usize,
+    pub disabled: bool,
+}
+
+/// 渲染标签总览图；可用和禁用分段，段内按数量从多到少。
+pub fn render_tag_list_png(items: &[TagListItem]) -> Result<Vec<u8>> {
+    let available = items.iter().filter(|item| !item.disabled).count();
+    let disabled = items.len() - available;
+    let columns = if items.len() <= 30 {
+        3
+    } else if items.len() <= 120 {
+        4
+    } else {
+        5
+    };
+    let content_width = WIDTH as i32 - PAD * 2;
+    let gap = 14;
+    let cell_width = (content_width - gap * (columns as i32 - 1)) / columns as i32;
+    let row_height = 54;
+    let header_height = PAD + 34 + line_height(54.0) + 16 + line_height(22.0) + 28;
+    let section_height = line_height(28.0) + 22;
+    let available_rows = available.div_ceil(columns);
+    let disabled_rows = disabled.div_ceil(columns);
+    let mut height = header_height
+        + section_height
+        + available_rows.max(1) as i32 * row_height
+        + 30
+        + if disabled > 0 {
+            section_height + disabled_rows as i32 * row_height + 30
+        } else {
+            0
+        }
+        + 76;
+    height = height.max(640);
+    let mut image = RgbaImage::from_pixel(WIDTH, height as u32, Rgba(BG));
+    let mut y = PAD;
+    draw_text(&mut image, PAD, y, "TAGS INDEX", 15.0, GOLD);
+    y += 30;
+    draw_text(&mut image, PAD, y, "标签总览", 54.0, TEXT);
+    y += line_height(56.0) + 6;
+    draw_text(
+        &mut image,
+        PAD,
+        y,
+        &format!(
+            "共 {} 个标签  ·  可用 {available}  ·  禁用 {disabled}",
+            items.len()
+        ),
+        22.0,
+        MUTED,
+    );
+    y += line_height(22.0) + 20;
+    hairline(&mut image, PAD, y, content_width, HAIRLINE);
+    y += 22;
+
+    let mut available_items = items
+        .iter()
+        .filter(|item| !item.disabled)
+        .collect::<Vec<_>>();
+    available_items.sort_by(|left, right| {
+        right
+            .count
+            .cmp(&left.count)
+            .then_with(|| left.label.cmp(&right.label))
+    });
+    let mut disabled_items = items
+        .iter()
+        .filter(|item| item.disabled)
+        .collect::<Vec<_>>();
+    disabled_items.sort_by(|left, right| {
+        right
+            .count
+            .cmp(&left.count)
+            .then_with(|| left.label.cmp(&right.label))
+    });
+
+    y = draw_tag_section(
+        &mut image,
+        y,
+        "可用标签",
+        SAGE,
+        available,
+        &available_items,
+        columns,
+        cell_width,
+        row_height,
+    );
+    if !disabled_items.is_empty() {
+        y = draw_tag_section(
+            &mut image,
+            y,
+            "禁用标签",
+            MAUVE,
+            disabled,
+            &disabled_items,
+            columns,
+            cell_width,
+            row_height,
+        );
+    }
+    let _ = y;
+    let footer_y = height - 58;
+    hairline(&mut image, PAD, footer_y, content_width, HAIRLINE);
+    draw_text(
+        &mut image,
+        PAD,
+        footer_y + 20,
+        "禁用标签 / 启用标签 管理标签 · 禁用表情 / 启用表情 管理单个表情",
+        15.0,
+        DIMMED,
+    );
+    encode(image)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_tag_section(
+    image: &mut RgbaImage,
+    mut y: i32,
+    title: &str,
+    accent: [u8; 4],
+    count: usize,
+    section_items: &[&TagListItem],
+    columns: usize,
+    cell_width: i32,
+    row_height: i32,
+) -> i32 {
+    fill_rect(image, PAD, y + 8, 8, 8, accent);
+    draw_text(image, PAD + 18, y, &format!("{title}  {count}"), 28.0, TEXT);
+    y += line_height(28.0) + 10;
+    hairline(image, PAD, y, WIDTH as i32 - PAD * 2, HAIRLINE_SOFT);
+    y += 14;
+    if section_items.is_empty() {
+        draw_text(image, PAD + 4, y + 4, "（无）", 20.0, DIMMED);
+        return y + row_height;
+    }
+    let number_font = 15.0;
+    for (index, item) in section_items.iter().enumerate() {
+        let column = index % columns;
+        let row = index / columns;
+        let x = PAD + column as i32 * (cell_width + 14);
+        let cell_y = y + row as i32 * row_height;
+        fill_rect(image, x, cell_y + 10, 5, 5, accent);
+        let label = item.label.clone();
+        let size = fit_size(&label, 18.0, cell_width - 70, 14.0);
+        draw_text(image, x + 14, cell_y + 4, &label, size, TEXT);
+        let count_label = format!("{} 个", item.count);
+        draw_text(
+            image,
+            x + cell_width - text_width(&count_label, number_font) - 4,
+            cell_y + 4,
+            &count_label,
+            number_font,
+            DIMMED,
+        );
+        hairline(image, x, cell_y + row_height - 2, cell_width, HAIRLINE_SOFT);
+    }
+    y + (section_items.len().div_ceil(columns) as i32) * row_height + 18
 }
 
 #[derive(Debug, Clone)]
@@ -388,7 +534,7 @@ pub fn render_meme_list_png(items: &[MemeListItem], backend: &str) -> Result<Vec
         PAD,
         y,
         &format!(
-            "共 {} 个  ·  {backend} 后端  ·  可用 {available}  ·  标签禁用 {disabled}",
+            "共 {} 个  ·  {backend} 后端  ·  可用 {available}  ·  禁用 {disabled}",
             items.len()
         ),
         22.0,
@@ -427,7 +573,7 @@ pub fn render_meme_list_png(items: &[MemeListItem], backend: &str) -> Result<Vec
         y = draw_section(
             &mut image,
             y,
-            "标签禁用",
+            "禁用",
             MAUVE,
             disabled,
             &disabled_items,
@@ -512,7 +658,7 @@ fn fit_size(text: &str, mut size: f32, max_width: i32, minimum: f32) -> f32 {
 }
 
 fn draw_legend(image: &mut RgbaImage, right: i32, y: i32) {
-    let entries = [(SAGE, "可用"), (MAUVE, "标签禁用")];
+    let entries = [(SAGE, "可用"), (MAUVE, "禁用")];
     let size = 15.0;
     let gap = 18;
     let mut width = 0;
@@ -557,6 +703,18 @@ mod tests {
             render_meme_list_png(&items, "Rust").unwrap(),
         )
         .unwrap();
+        let tags = (0..30)
+            .map(|index| TagListItem {
+                label: format!("标签{index}"),
+                count: 80 - index,
+                disabled: index % 4 == 0,
+            })
+            .collect::<Vec<_>>();
+        std::fs::write(
+            root.join("../../target/tag-preview.png"),
+            render_tag_list_png(&tags).unwrap(),
+        )
+        .unwrap();
     }
 
     #[test]
@@ -582,5 +740,17 @@ mod tests {
         assert!(list.starts_with(b"\x89PNG"));
         let list = image::load_from_memory(&list).unwrap();
         assert!(list.height() > 1000);
+
+        let tags = (0..30)
+            .map(|index| TagListItem {
+                label: format!("标签{index}"),
+                count: index,
+                disabled: index % 4 == 0,
+            })
+            .collect::<Vec<_>>();
+        let tags = render_tag_list_png(&tags).unwrap();
+        assert!(tags.starts_with(b"\x89PNG"));
+        let tags = image::load_from_memory(&tags).unwrap();
+        assert!(tags.height() > 500);
     }
 }
