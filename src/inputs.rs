@@ -51,6 +51,55 @@ pub(crate) fn current_image_sources(event: &Event<'_>) -> Vec<String> {
     sources
 }
 
+/// QQ 官方引用消息（message_type=103）里的被引用图片。
+///
+/// 群聊/单聊事件在 `msg_elements[*].attachments` 中携带被引用附件，
+/// 这里递归读取所有图片 URL；没有附件时返回空，由调用方回退到头像。
+pub(crate) fn quoted_image_sources(event: &Event<'_>) -> Vec<String> {
+    let mut sources = Vec::new();
+    let raw = event.raw();
+    let source = raw.get("raw").unwrap_or(raw);
+    if let Some(elements) = source.get("msg_elements") {
+        collect_quoted_images(elements, &mut sources, 0);
+    }
+    sources.sort();
+    sources.dedup();
+    sources
+}
+
+fn collect_quoted_images(value: &Value, sources: &mut Vec<String>, depth: usize) {
+    if depth > 4 {
+        return;
+    }
+    let elements = match value {
+        Value::Array(elements) => elements.as_slice(),
+        Value::Object(_) => std::slice::from_ref(value),
+        _ => return,
+    };
+    for element in elements {
+        if let Some(attachments) = element.get("attachments").and_then(Value::as_array) {
+            for attachment in attachments {
+                let content_type = attachment
+                    .get("content_type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if !content_type.starts_with("image/") {
+                    continue;
+                }
+                if let Some(url) = attachment.get("url").and_then(Value::as_str) {
+                    let url = url.trim();
+                    if !url.is_empty() {
+                        sources.push(url.to_string());
+                    }
+                }
+            }
+        }
+        if let Some(nested) = element.get("msg_elements") {
+            collect_quoted_images(nested, sources, depth + 1);
+        }
+    }
+}
+
 /// 当前消息引用的被回复消息 ID。
 pub(crate) fn reply_message_id(event: &Event<'_>) -> Option<String> {
     if let Some(domain) = event.domain_event()

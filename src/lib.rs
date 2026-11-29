@@ -205,6 +205,7 @@ async fn handle_make(
     let avatars = avatars_for_texts(event, &mut texts);
     fill_texts_from_mentions(event, &info, &mut texts);
     let mut sources = inputs::current_image_sources(event);
+    sources.extend(inputs::quoted_image_sources(event));
     match inputs::reply_image_sources(bot, event).await {
         Ok(reply_sources) => sources.extend(reply_sources),
         Err(message) => {
@@ -1024,6 +1025,7 @@ async fn random_meme(
 
     let raw = data.args.trim();
     let mut sources = inputs::current_image_sources(event);
+    sources.extend(inputs::quoted_image_sources(event));
     match inputs::reply_image_sources(bot, event).await {
         Ok(reply_sources) => sources.extend(reply_sources),
         Err(message) => {
@@ -1597,6 +1599,7 @@ async fn operation_images(
     context: &PluginContext,
 ) -> Result<Option<Vec<Vec<u8>>>> {
     let mut sources = inputs::current_image_sources(event);
+    sources.extend(inputs::quoted_image_sources(event));
     match inputs::reply_image_sources(bot, event).await {
         Ok(reply_sources) => sources.extend(reply_sources),
         Err(message) => {
@@ -2375,6 +2378,26 @@ mod tests {
         assert_eq!(action["params"]["message"][0]["type"], "image");
         assert_eq!(action["params"]["message_id"], "qq-msg-1");
         assert_eq!(action["params"]["event_id"], "qq-event-1");
+    }
+
+    #[test]
+    fn extracts_qq_quoted_images() {
+        let raw = json!({
+            "raw": {
+                "msg_elements": [
+                    {
+                        "attachments": [
+                            {"content_type": "image/png", "url": "https://example.invalid/quoted.png"}
+                        ]
+                    }
+                ]
+            }
+        });
+        let event = Event::new(&raw);
+        assert_eq!(
+            inputs::quoted_image_sources(&event),
+            vec!["https://example.invalid/quoted.png".to_string()]
+        );
     }
 
     #[test]
