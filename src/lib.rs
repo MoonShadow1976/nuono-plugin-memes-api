@@ -2175,7 +2175,7 @@ fn lock_write<T>(lock: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
 
 #[nuono_plugin(
     name = "nuono-plugin-memes-api",
-    version = "1.0.0",
+    version = "1.1.0",
     description = "调用 meme-generator API 制作表情包，支持服务端全部模板",
     state_fields = "state"
 )]
