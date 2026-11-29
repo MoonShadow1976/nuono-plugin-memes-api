@@ -111,10 +111,6 @@ const RESERVED_COMMANDS: &[&str] = &[
     "gif倒放",
     "倒放",
     "gif变速",
-    "字符化",
-    "字符画",
-    "转字符",
-    "ascii画",
 ];
 
 #[derive(Default)]
@@ -1197,8 +1193,7 @@ async fn image_help(
 6. 灰度 / 灰度图 / 黑白\n\
 7. 反相/反色\n\
 8. 横向拼接 / 纵向拼接（至少两张）\n\
-9. gif分解 / gif合成 [帧间隔] / gif倒放 / gif变速 0.5x\n\
-10. 字符化 / 字符画 / 转字符（附带图片）",
+9. gif分解 / gif合成 [帧间隔] / gif倒放 / gif变速 0.5x",
     )
     .await?;
     Ok(())
@@ -1409,37 +1404,6 @@ async fn grayscale_image(
         return Ok(());
     };
     send_image_result(bot, &config, api.grayscale(image).await).await
-}
-
-#[nuono_command(
-    pattern = "字符化",
-    aliases = ["字符画", "转字符", "ascii画"],
-    description = "把图片转成字符画文本",
-    usage = "字符化（附带图片）"
-)]
-async fn ascii_art(
-    bot: &Bot,
-    event: &Event<'_>,
-    _data: MatchData,
-    state: &MemesState,
-) -> Result<()> {
-    let context = state.runtime.context()?;
-    let Some(images) = operation_images(bot, event, &context).await? else {
-        return Ok(());
-    };
-    let Some(image) = images.first() else {
-        bot.send("请附带一张图片，或引用一张图片再发送「字符化」。")
-            .await?;
-        return Ok(());
-    };
-    match render::render_ascii_art(image) {
-        Ok(art) => bot.send(format!("字符画：\n{art}")).await?,
-        Err(error) => {
-            tracing::warn!(error = %error, "生成字符画失败");
-            bot.send(format!("字符化失败：{error}")).await?;
-        }
-    }
-    Ok(())
 }
 
 #[nuono_command(pattern = "反相", aliases = ["反色"], description = "反相图片颜色", usage = "反相")]
@@ -2213,7 +2177,7 @@ fn lock_write<T>(lock: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
 
 #[nuono_plugin(
     name = "nuono-plugin-memes-api",
-    version = "1.2.0",
+    version = "1.3.0",
     description = "调用 meme-generator API 制作表情包，支持服务端全部模板",
     state_fields = "state"
 )]
@@ -2965,7 +2929,7 @@ mod tests {
     async fn reserved_image_commands_are_not_stolen() {
         let mock = start_mock().await;
         let (_host, plugin) = loaded_plugin(&mock.base_url).await;
-        for command in ["灰度", "灰度化", "字符化", "字符画"] {
+        for command in ["灰度", "灰度化"] {
             let raw = group_event(123, 456, command);
             let response = plugin.on_event(&Event::new(&raw)).await.unwrap();
             assert!(
@@ -3260,28 +3224,6 @@ mod input_tests {
             .find(|action| action["action"] == "read_user_avatar")
             .expect("avatar request");
         assert_eq!(avatar["params"]["identity"]["value"], "789");
-    }
-
-    #[tokio::test]
-    async fn ascii_art_command_uses_current_image() {
-        let mock = start_mock().await;
-        let (_host, plugin) = loaded_plugin(&mock.base_url).await;
-        let test = TestBot::new().in_group(123);
-        let mut raw = group_event(123, 456, "字符化");
-        raw["route"] = json!({
-            "platform": "onebot",
-            "instance_id": "test-instance",
-            "bot_self_id": "10000"
-        });
-        raw["message"] = json!([
-            {"type": "image", "data": {"file": format!("base64://{}", STANDARD.encode(sample_png()))}}
-        ]);
-        let event = Event::new(&raw);
-        let data = MatchData::new("字符化".into()).with_args("".into());
-        test.call_command_with(&plugin, "字符化", &event, data)
-            .await
-            .unwrap();
-        assert!(test.sent_texts().iter().any(|text| text.contains("字符画")));
     }
 
     #[tokio::test]
