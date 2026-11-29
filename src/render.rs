@@ -139,34 +139,6 @@ fn draw_text(image: &mut RgbaImage, x: i32, y: i32, text: &str, size: f32, color
 }
 
 /// 生成一张白色空白 PNG，用于表情详情示意图。
-pub(crate) fn render_ascii_art(data: &[u8]) -> anyhow::Result<String> {
-    let image =
-        image::load_from_memory(data).map_err(|error| anyhow::anyhow!("解析图片失败：{error}"))?;
-    let (width, height) = (image.width(), image.height());
-    let target_width = width.clamp(1, 64);
-    let target_height = ((height as f64 / width.max(1) as f64) * target_width as f64 * 0.5)
-        .round()
-        .clamp(1.0, 40.0) as u32;
-    let gray = image.to_luma8();
-    let resized = image::imageops::resize(
-        &gray,
-        target_width,
-        target_height,
-        image::imageops::FilterType::Triangle,
-    );
-    let ramp = ['@', '%', '#', '*', '+', '=', '-', ':', '.', ' '];
-    let mut output = String::with_capacity((target_width + 1) as usize * target_height as usize);
-    for y in 0..target_height {
-        for x in 0..target_width {
-            let value = resized.get_pixel(x, y).0[0] as usize;
-            let index = value * (ramp.len() - 1) / 255;
-            output.push(ramp[index]);
-        }
-        output.push('\n');
-    }
-    Ok(output.trim_end().to_string())
-}
-
 pub fn blank_png(width: u32, height: u32) -> Result<Vec<u8>> {
     encode(RgbaImage::from_pixel(
         width.max(1),
@@ -232,12 +204,11 @@ fn sections() -> Vec<(&'static str, Vec<(&'static str, &'static str)>)> {
             ],
         ),
         (
-            "图片工具（字符化不依赖后端）",
+            "图片工具（仅 Rust 后端）",
             vec![
                 ("图片操作", "查看翻转、缩放、裁剪、拼接和 GIF 命令"),
                 ("水平翻转 / 竖直翻转 / 旋转", "基础变换"),
                 ("缩放 / 裁剪 / 灰度 / 黑白 / 反相", "尺寸和颜色处理"),
-                ("字符化 / 字符画", "把图片转成字符画文本"),
                 ("gif分解 / gif合成 / gif倒放 / gif变速", "GIF 编辑"),
             ],
         ),
@@ -791,19 +762,6 @@ mod tests {
             tag_image.height(),
             tag_png.len() / 1024,
             tag_ms
-        );
-    }
-
-    #[test]
-    fn renders_ascii_art() {
-        let image = RgbaImage::from_pixel(8, 8, image::Rgba([32, 32, 32, 255]));
-        let png = encode(image).unwrap();
-        let art = render_ascii_art(&png).unwrap();
-        assert!(!art.trim().is_empty());
-        assert!(art.lines().count() <= 40);
-        assert!(
-            art.chars()
-                .all(|ch| ch == '\n' || ch == ' ' || ch.is_ascii())
         );
     }
 
