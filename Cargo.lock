@@ -2184,7 +2184,7 @@ dependencies = [
 
 [[package]]
 name = "nuono-ai"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -2202,11 +2202,10 @@ dependencies = [
 
 [[package]]
 name = "nuono-app"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "anyhow",
  "async-trait",
- "base64 0.23.1",
  "chrono",
  "chrono-tz",
  "croner",
@@ -2237,7 +2236,7 @@ dependencies = [
 
 [[package]]
 name = "nuono-domain"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "chrono",
  "serde",
@@ -2247,7 +2246,7 @@ dependencies = [
 
 [[package]]
 name = "nuono-error"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "anyhow",
  "regex",
@@ -2258,7 +2257,7 @@ dependencies = [
 
 [[package]]
 name = "nuono-memory"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "chrono",
  "hex",
@@ -2272,7 +2271,7 @@ dependencies = [
 
 [[package]]
 name = "nuono-plugin"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2305,7 +2304,7 @@ dependencies = [
 
 [[package]]
 name = "nuono-plugin-macros"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2314,7 +2313,7 @@ dependencies = [
 
 [[package]]
 name = "nuono-plugin-memes-api"
-version = "0.4.0"
+version = "1.1.0"
 dependencies = [
  "ab_glyph",
  "anyhow",
@@ -2334,7 +2333,7 @@ dependencies = [
 
 [[package]]
 name = "nuono-plugin-test"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2345,7 +2344,7 @@ dependencies = [
 
 [[package]]
 name = "nuono-rag"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "hex",
  "nuono-ai",

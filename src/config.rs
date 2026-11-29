@@ -30,6 +30,30 @@ pub struct Config {
     /// 制作表情时的指令前缀；留空表示直接发送关键词或快捷指令
     #[config(default = "")]
     pub command_prefix: String,
+
+    /// 是否读取用户消息体里的图片
+    #[config(default = true)]
+    pub allow_message_images: bool,
+
+    /// 是否读取引用/回复消息里的图片
+    #[config(default = true)]
+    pub allow_reply_images: bool,
+
+    /// 是否启用纯文字表情（模板不接收图片）
+    #[config(default = true)]
+    pub enable_text_memes: bool,
+
+    /// 是否启用纯图片表情（模板不接收文字）
+    #[config(default = true)]
+    pub enable_image_memes: bool,
+
+    /// 是否启用图文混合表情（模板同时支持图片和文字）
+    #[config(default = true)]
+    pub enable_mixed_memes: bool,
+
+    /// 输入文字黑名单，多个词用逗号/空格分隔；命中后拒绝绘制
+    #[config(default = "傻逼")]
+    pub blocked_words: String,
 }
 
 impl Config {

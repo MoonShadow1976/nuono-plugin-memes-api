@@ -1,12 +1,15 @@
 [package]
 name = "nuono-plugin-memes-api"
-version = "0.4.0"
+version = "1.1.0"
 edition = "2024"
 publish = false
 authors = ["MoonShadow1976"]
 description = "Nuono 表情包制作插件，对接 meme-generator-rs API，支持选项、快捷指令、图片与 GIF 操作"
 license = "GPL-3.0-only"
 repository = "https://github.com/MoonShadow1976/nuono-plugin-memes-api"
+
+[package.metadata.nuono]
+name = "表情包制作"
 
 [workspace]
 

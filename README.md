@@ -34,6 +34,12 @@ Nuono 表情包制作插件，对接 meme-generator 的 HTTP API，支持 Python
 | auto_install | true | 本机服务不可达时自动下载并启动 Rust 版（Python 版请手动部署） |
 | auto_avatar | true | 图片不足时用发送者头像补位 |
 | command_prefix | 空 | 制作表情的前缀；留空直接发关键词，设置“表情”后可发 表情爱丽丝说 |
+| allow_message_images | true | 是否读取用户消息体里的图片 |
+| allow_reply_images | true | 是否读取引用/回复消息里的图片 |
+| blocked_words | 傻逼 | 输入文字黑名单，逗号/空格分隔；命中后拒绝绘制 |
+| enable_text_memes | true | 是否启用纯文字表情 |
+| enable_image_memes | true | 是否启用纯图片表情 |
+| enable_mixed_memes | true | 是否启用图文混合表情 |
 
 ## 指令
 
@@ -90,6 +96,12 @@ Nuono 表情包制作插件，对接 meme-generator 的 HTTP API，支持 Python
 - 快捷指令可以继续附带文字或选项，显式选项会覆盖快捷指令里的预设值。
 - 随机表情会按候选模板分别解析选项；快捷指令请直接使用对应关键词。
 
+### 输入文字黑名单
+
+- `blocked_words` 默认包含“傻逼”，可在控制台修改；多个词用逗号或空格分隔。
+- 制作或随机表情时，用户输入命中任一黑名单词会收到警告并拒绝绘制，不会请求后端。
+- 检查范围是用户输入的表情参数文字，不检查模板自带默认文字。
+
 ### 标签与单个表情禁用
 
 - 标签由后端 info 的 tags 提供；`标签列表` 绘制标签总览图，按可用数量排序，可用/禁用分段。
@@ -139,6 +151,9 @@ Nuono 表情包制作插件，对接 meme-generator 的 HTTP API，支持 Python
 - GIF 分解最多发送前 10 帧，完整结果未打包成 zip。
 - Python 版只支持生成，不支持图片操作/GIF 编辑；Rust 版才提供 `/tools/image_operations`。
 - `auto` 会优先选择 Rust 版，这样图片操作可用；如果只有 Python 版，会自动回退到 Python。
+- `allow_message_images` / `allow_reply_images` 只控制制作和随机表情的取图；图片操作命令仍然读取用户明确发送/引用的图片。
+- `enable_text_memes` / `enable_image_memes` / `enable_mixed_memes` 控制三类模板是否出现在制作、列表、搜索、随机、详情中。
+- QQ 官方图片下载失败时会尝试直接用 HTTP 下载一次；仍失败才提示读取失败。
 - 自动安装跟随最新正式 Release；GitHub API 不可用时回退 v0.2.3，可通过删除数据目录中的版本标记重新安装。
 - 缓存保存在内存中，重启宿主后重新拉取；修改配置会清空后端和表情缓存。
 - 标签禁用状态持久化在插件数据目录。
