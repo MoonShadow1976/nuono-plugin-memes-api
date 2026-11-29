@@ -303,7 +303,7 @@ pub fn render_help_png(prefix: &str) -> Result<Vec<u8>> {
         hairline(&mut image, PAD, y, content_width, HAIRLINE_SOFT);
         y += 16;
         for (command, description) in items {
-            draw_text(&mut image, PAD, y, command, 21.0, GOLD);
+            draw_text(&mut image, PAD, y, command, 21.0, TEXT);
             y += line_height(21.0);
             y = draw_wrapped(
                 &mut image,
@@ -319,16 +319,20 @@ pub fn render_help_png(prefix: &str) -> Result<Vec<u8>> {
         }
         y += 18;
     }
-    hairline(&mut image, PAD, height - 58, content_width, HAIRLINE);
+    let footer_y = y + 8;
+    hairline(&mut image, PAD, footer_y, content_width, HAIRLINE);
     draw_text(
         &mut image,
         PAD,
-        height - 38,
+        footer_y + 20,
         "表情列表看全部表情 · 标签列表看标签 · 图片操作看图片工具",
         15.0,
         DIMMED,
     );
-    encode(image)
+    let final_height = (footer_y + 20 + line_height(15.0) + PAD).max(640) as u32;
+    let cropped =
+        image::imageops::crop_imm(&image, 0, 0, WIDTH, final_height.min(image.height())).to_image();
+    encode(cropped)
 }
 
 #[derive(Debug, Clone)]
