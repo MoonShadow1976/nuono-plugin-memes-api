@@ -26,6 +26,16 @@ use api::{ApiError, Backend, ImageInput, MemeApi, MemeInfo, build_http};
 use config::Config;
 use generator::GeneratorManager;
 
+const LUCIELLE_PNG: &[u8] = include_bytes!("../assets/Lucielle.png");
+
+fn fallback_preview_image() -> Vec<u8> {
+    if image::load_from_memory(LUCIELLE_PNG).is_ok() {
+        LUCIELLE_PNG.to_vec()
+    } else {
+        render::blank_png(8, 8).unwrap_or_default()
+    }
+}
+
 const HELP: &str = "表情包制作（meme-generator API）
 用法：<前缀><关键词/快捷指令> [选项] [文字1|文字2]
 前缀由插件设置 command_prefix 决定，默认为空；设置“表情”后可直接发送 表情爱丽丝说 你好。
@@ -414,25 +424,29 @@ async fn template_detail(
     } else {
         info.tags.join("、")
     };
-    let defaults = if info.params.default_texts.is_empty() {
-        "无".to_string()
-    } else {
-        info.params.default_texts.join("|")
-    };
-    let options = if info.params.options.is_empty() {
-        "无".to_string()
-    } else {
-        info.params
-            .options
-            .iter()
-            .map(describe_option)
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
-    let shortcuts = if info.shortcuts.is_empty() {
-        "无".to_string()
-    } else {
-        info.shortcuts
+    let mut lines = vec![
+        format!("{}（{}）", first_keyword(info), info.key),
+        format!("关键词：{keywords}"),
+        format!("标签：{tags}"),
+        format!(
+            "图片：{}",
+            count_range(info.params.min_images, info.params.max_images, "张")
+        ),
+        format!(
+            "文字：{}",
+            count_range(info.params.min_texts, info.params.max_texts, "段")
+        ),
+    ];
+    if !info.params.default_texts.is_empty() {
+        lines.push(format!("默认文字：{}", info.params.default_texts.join("|")));
+    }
+    if !info.params.options.is_empty() {
+        lines.push("选项：".to_string());
+        lines.extend(info.params.options.iter().map(describe_option));
+    }
+    if !info.shortcuts.is_empty() {
+        let shortcuts = info
+            .shortcuts
             .iter()
             .map(|shortcut| {
                 shortcut
@@ -441,32 +455,11 @@ async fn template_detail(
                     .unwrap_or_else(|| shortcut.pattern.clone())
             })
             .collect::<Vec<_>>()
-            .join("、")
-    };
-    let mut text = format!(
-        "{}（{}
-关键词：{}
-标签：{}
-图片：{}
-文字：{}
-默认文字：{}
-选项：
-{}
-快捷：
-{}
-
-用法：表情 {} [选项] 文字1|文字2",
-        first_keyword(info),
-        info.key,
-        keywords,
-        tags,
-        count_range(info.params.min_images, info.params.max_images, "张"),
-        count_range(info.params.min_texts, info.params.max_texts, "段"),
-        defaults,
-        options,
-        shortcuts,
-        first_keyword(info),
-    );
+            .join("、");
+        lines.push(format!("快捷：{shortcuts}"));
+    }
+    let mut detail_body = lines.join("\n");
+    let usage = format!("用法：表情 {} [选项] 文字1|文字2", first_keyword(info));
     let mut preview = None;
     let mut preview_error = None;
     match resolve_backend(state, &context, &config).await {
@@ -482,13 +475,20 @@ async fn template_detail(
                     preview_texts.push("示例文字".to_string());
                 }
                 preview_texts.truncate(info.params.max_texts);
-                let blank = match render::blank_png(8, 8) {
-                    Ok(blank) => blank,
+                let blank = match context.assets().read("Lucielle.png").await {
+                    Ok(bytes) if image::load_from_memory(&bytes).is_ok() => bytes.to_vec(),
+                    Ok(_) => {
+                        tracing::warn!("Lucielle.png 不是有效图片，使用内置素材");
+                        fallback_preview_image()
+                    }
                     Err(error) => {
-                        preview_error = Some(error.to_string());
-                        Vec::new()
+                        tracing::warn!(error = %error, "读取 Lucielle.png 失败，使用内置素材");
+                        fallback_preview_image()
                     }
                 };
+                if blank.is_empty() {
+                    preview_error = Some("读取详情示意图素材失败".to_string());
+                }
                 if !blank.is_empty() {
                     let images = (0..image_count)
                         .map(|_| ImageInput {
@@ -511,11 +511,20 @@ async fn template_detail(
     }
     if let Some(error) = preview_error {
         tracing::warn!(error = %error, key = %info.key, "生成表情详情示意图失败");
-        text.push_str(&format!("\n\n示意图生成失败：{error}"));
+        detail_body.push_str(&format!("\n\n示意图生成失败：{error}"));
     }
-    bot.send(text).await?;
-    if let Some(png) = preview {
-        bot.send_image(png).await?;
+    match preview {
+        Some(png) => {
+            let message = vec![
+                MessageSegment::text(format!("{detail_body}\n\n")),
+                MessageSegment::image(format!("base64://{}", STANDARD.encode(png))),
+                MessageSegment::text(format!("\n{usage}")),
+            ];
+            bot.send(message).await?;
+        }
+        None => {
+            bot.send(format!("{detail_body}\n\n{usage}")).await?;
+        }
     }
     Ok(())
 }
