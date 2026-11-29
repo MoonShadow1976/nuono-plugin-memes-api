@@ -200,11 +200,24 @@ async fn handle_make(
             return Ok(add_reply_context(event, event.reply_text(message)));
         }
     };
+    if let Some(word) = blocked_word(config, args) {
+        return Ok(add_reply_context(
+            event,
+            event.reply_text(format!("输入包含违禁词「{word}」，已拒绝绘制。")),
+        ));
+    }
     let info = resolved.info.clone();
     let mut texts = resolved.texts;
     let avatars = avatars_for_texts(event, &mut texts);
     fill_texts_from_mentions(event, &info, &mut texts);
-    let sources = match inputs::ordered_image_sources(bot, event).await {
+    let sources = match inputs::ordered_image_sources(
+        bot,
+        event,
+        config.allow_reply_images,
+        config.allow_message_images,
+    )
+    .await
+    {
         Ok(sources) => sources,
         Err(message) => {
             return Ok(add_reply_context(event, event.reply_text(message)));
@@ -1022,7 +1035,19 @@ async fn random_meme(
     let infos = visible_infos(state, all_infos.as_slice());
 
     let raw = data.args.trim();
-    let sources = match inputs::ordered_image_sources(bot, event).await {
+    if let Some(word) = blocked_word(&config, raw) {
+        bot.send(format!("输入包含违禁词「{word}」，已拒绝绘制。"))
+            .await?;
+        return Ok(());
+    }
+    let sources = match inputs::ordered_image_sources(
+        bot,
+        event,
+        config.allow_reply_images,
+        config.allow_message_images,
+    )
+    .await
+    {
         Ok(sources) => sources,
         Err(message) => {
             bot.send(message).await?;
@@ -1594,7 +1619,7 @@ async fn operation_images(
     event: &Event<'_>,
     context: &PluginContext,
 ) -> Result<Option<Vec<Vec<u8>>>> {
-    let sources = match inputs::ordered_image_sources(bot, event).await {
+    let sources = match inputs::ordered_image_sources(bot, event, true, true).await {
         Ok(sources) => sources,
         Err(message) => {
             bot.send(message).await?;
@@ -1887,6 +1912,17 @@ fn build_api(
     }
 }
 
+fn blocked_word(config: &Config, text: &str) -> Option<String> {
+    let text = text.to_lowercase();
+    config
+        .blocked_words
+        .split([',', '，', '、', ';', '；', '|', ' ', '\t', '\n'])
+        .map(str::trim)
+        .filter(|word| !word.is_empty())
+        .find(|word| text.contains(&word.to_lowercase()))
+        .map(ToOwned::to_owned)
+}
+
 fn tag_settings_path(context: &PluginContext) -> std::path::PathBuf {
     context.data_dir().join("disabled_tags.json")
 }
@@ -2109,7 +2145,7 @@ fn lock_write<T>(lock: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
 
 #[nuono_plugin(
     name = "nuono-plugin-memes-api",
-    version = "0.3.0",
+    version = "1.0.0",
     description = "调用 meme-generator API 制作表情包，支持服务端全部模板",
     state_fields = "state"
 )]
@@ -2395,6 +2431,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn image_source_switches_are_respected() {
+        let raw = json!({
+            "message": [
+                {"type": "image", "data": {"url": "https://example.invalid/current.png"}}
+            ],
+            "raw": {
+                "msg_elements": [
+                    {
+                        "attachments": [
+                            {"content_type": "image/png", "url": "https://example.invalid/quoted.png"}
+                        ]
+                    }
+                ]
+            }
+        });
+        let event = Event::new(&raw);
+        let test = TestBot::new();
+        let none = inputs::ordered_image_sources(test.bot(), &event, false, false)
+            .await
+            .unwrap();
+        assert!(none.is_empty());
+        let current = inputs::ordered_image_sources(test.bot(), &event, false, true)
+            .await
+            .unwrap();
+        assert_eq!(current, vec!["https://example.invalid/current.png"]);
+        let reply = inputs::ordered_image_sources(test.bot(), &event, true, false)
+            .await
+            .unwrap();
+        assert_eq!(reply, vec!["https://example.invalid/quoted.png"]);
+    }
+
+    #[tokio::test]
     async fn quoted_image_outranks_current_message_image() {
         let raw = json!({
             "message": [
@@ -2412,7 +2480,7 @@ mod tests {
         });
         let event = Event::new(&raw);
         let test = TestBot::new();
-        let sources = inputs::ordered_image_sources(test.bot(), &event)
+        let sources = inputs::ordered_image_sources(test.bot(), &event, true, true)
             .await
             .unwrap();
         assert_eq!(
@@ -2457,6 +2525,9 @@ mod tests {
         assert_eq!(config.timeout_secs, 60);
         assert_eq!(config.api_type, "auto");
         assert_eq!(config.command_prefix, "");
+        assert!(config.allow_message_images);
+        assert!(config.allow_reply_images);
+        assert_eq!(config.blocked_words, "傻逼");
     }
 
     #[test]
@@ -2513,6 +2584,21 @@ mod tests {
             test.sent_texts()
                 .iter()
                 .any(|text| text.contains("已启用标签"))
+        );
+    }
+
+    #[tokio::test]
+    async fn blocks_blacklisted_text_without_drawing() {
+        let mock = start_mock().await;
+        let (_host, plugin) = loaded_plugin(&mock.base_url).await;
+        let test = TestBot::new().in_group(123);
+        let payloads = call_make(&test, &plugin, "测试 傻逼", "测试 傻逼").await;
+        assert!(payloads.iter().any(|payload| payload.contains("违禁词")));
+        assert!(
+            !mock
+                .requests()
+                .iter()
+                .any(|request| request.path == "/memes/test")
         );
     }
 
@@ -3021,6 +3107,22 @@ mod input_tests {
                 .iter()
                 .any(|request| request.path == "/memes/needimage")
         );
+    }
+
+    #[tokio::test]
+    async fn direct_image_download_fallback_works() {
+        let mock = start_mock().await;
+        let host = TestHost::new().unwrap();
+        let mut plugin = Memes::default();
+        let context = host
+            .context(plugin.name(), json!({"api_url": mock.base_url}))
+            .unwrap();
+        plugin.on_load(&context).await.unwrap();
+        let bytes =
+            inputs::download_image_direct(&context, &format!("{}/image/result", mock.base_url))
+                .await
+                .unwrap();
+        assert_eq!(bytes, sample_png());
     }
 
     #[tokio::test]

@@ -5,6 +5,7 @@
 use nuono_plugin::Value;
 use nuono_plugin::domain::{DomainEventKind, IdentityKind, IdentityRef, MessageSegment};
 use nuono_plugin::media::MAX_IMAGE_BYTES;
+use nuono_plugin::tracing;
 use nuono_plugin::{Bot, Event, PluginContext, UserAvatar, UserAvatarRequest};
 
 use crate::api::ImageInput;
@@ -104,10 +105,17 @@ fn collect_quoted_images(value: &Value, sources: &mut Vec<String>, depth: usize)
 pub(crate) async fn ordered_image_sources(
     bot: &Bot,
     event: &Event<'_>,
+    allow_reply: bool,
+    allow_message: bool,
 ) -> std::result::Result<Vec<String>, String> {
-    let mut sources = quoted_image_sources(event);
-    sources.extend(reply_image_sources(bot, event).await?);
-    sources.extend(current_image_sources(event));
+    let mut sources = Vec::new();
+    if allow_reply {
+        sources.extend(quoted_image_sources(event));
+        sources.extend(reply_image_sources(bot, event).await?);
+    }
+    if allow_message {
+        sources.extend(current_image_sources(event));
+    }
     let mut seen = std::collections::HashSet::new();
     sources.retain(|source| seen.insert(source.clone()));
     Ok(sources)
@@ -261,7 +269,7 @@ pub(crate) async fn read_images(
     let message_id = event.message_id_str();
     let mut images = Vec::with_capacity(sources.len());
     for (index, source) in sources.iter().enumerate() {
-        let upload = bot
+        let bytes = match bot
             .read_inbound_image(
                 &route,
                 source,
@@ -270,13 +278,69 @@ pub(crate) async fn read_images(
                 MAX_IMAGE_BYTES,
             )
             .await
-            .map_err(|error| format!("读取第 {} 张图片失败：{error}", index + 1))?;
+        {
+            Ok(upload) => upload.bytes,
+            Err(error) => {
+                tracing::warn!(
+                    source = %source,
+                    error = %error,
+                    "读取入站图片失败，尝试直接下载"
+                );
+                match download_image_direct(context, source).await {
+                    Ok(bytes) => bytes,
+                    Err(fallback_error) => {
+                        return Err(format!(
+                            "读取第 {} 张图片失败：{error}；直接下载也失败：{fallback_error}",
+                            index + 1
+                        ));
+                    }
+                }
+            }
+        };
         images.push(ImageInput {
             name: format!("image{}", index + 1),
-            data: upload.bytes,
+            data: bytes,
         });
     }
     Ok(images)
+}
+
+pub(crate) async fn download_image_direct(
+    context: &PluginContext,
+    source: &str,
+) -> Result<Vec<u8>, String> {
+    let source = source.trim().replace("&amp;", "&");
+    if !(source.starts_with("http://") || source.starts_with("https://")) {
+        return Err("来源不是 http(s) 地址".to_string());
+    }
+    let response = context
+        .http()
+        .raw()
+        .get(&source)
+        .header("User-Agent", "Mozilla/5.0 Nuono-Memes/1.0")
+        .send()
+        .await
+        .map_err(|error| format!("请求失败：{error}"))?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!("HTTP {}", status.as_u16()));
+    }
+    if let Some(length) = response.content_length()
+        && length > MAX_IMAGE_BYTES as u64
+    {
+        return Err("图片超过大小限制".to_string());
+    }
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|error| format!("读取响应失败：{error}"))?;
+    if bytes.is_empty() {
+        return Err("下载结果为空".to_string());
+    }
+    if bytes.len() > MAX_IMAGE_BYTES {
+        return Err("图片超过大小限制".to_string());
+    }
+    Ok(bytes.to_vec())
 }
 
 fn identity_like(actor: &IdentityRef, value: &str) -> Option<IdentityRef> {

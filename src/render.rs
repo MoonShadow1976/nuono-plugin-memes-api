@@ -718,6 +718,54 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "压力测试：生成 1000 个表情和 300 个标签"]
+    fn stress_render_large_catalogs() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let items = (0..1000)
+            .map(|index| MemeListItem {
+                label: format!("压力表情{index}"),
+                key: format!("stress_{index}"),
+                disabled: index % 11 == 0,
+                reason: if index % 11 == 0 {
+                    "标签：压力测试".to_string()
+                } else {
+                    String::new()
+                },
+            })
+            .collect::<Vec<_>>();
+        let started = std::time::Instant::now();
+        let list = render_meme_list_png(&items, "Rust").unwrap();
+        let list_ms = started.elapsed().as_millis();
+        let image = image::load_from_memory(&list).unwrap();
+        std::fs::write(root.join("../../target/stress-list.png"), &list).unwrap();
+
+        let tags = (0..300)
+            .map(|index| TagListItem {
+                label: format!("压力标签{index}"),
+                count: 1000 - index,
+                disabled: index % 5 == 0,
+            })
+            .collect::<Vec<_>>();
+        let started = std::time::Instant::now();
+        let tag_png = render_tag_list_png(&tags).unwrap();
+        let tag_ms = started.elapsed().as_millis();
+        let tag_image = image::load_from_memory(&tag_png).unwrap();
+        std::fs::write(root.join("../../target/stress-tags.png"), &tag_png).unwrap();
+
+        println!(
+            "stress list: {}x{} {}KB {}ms; tags: {}x{} {}KB {}ms",
+            image.width(),
+            image.height(),
+            list.len() / 1024,
+            list_ms,
+            tag_image.width(),
+            tag_image.height(),
+            tag_png.len() / 1024,
+            tag_ms
+        );
+    }
+
+    #[test]
     fn renders_help_and_all_memes() {
         let help = render_help_png("").unwrap();
         assert!(help.starts_with(b"\x89PNG"));
