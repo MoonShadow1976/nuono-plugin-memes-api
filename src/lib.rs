@@ -191,7 +191,7 @@ async fn handle_make(
             return Ok(PluginResponse::Continue);
         }
     };
-    let infos = visible_infos(state, all_infos.as_slice());
+    let infos = visible_infos(state, all_infos.as_slice(), config);
 
     let resolved = match args::resolve(infos.as_slice(), args) {
         Ok(Some(resolved)) => resolved,
@@ -331,20 +331,21 @@ async fn list_templates(
                 .cloned()
                 .collect::<Vec<_>>();
             let key_blocked = settings.is_key_disabled(&info.key);
-            let reason = if key_blocked && blocked_tags.is_empty() {
-                "单独禁用".to_string()
-            } else if key_blocked {
-                format!("单独禁用；标签：{}", blocked_tags.join("、"))
-            } else if !blocked_tags.is_empty() {
-                format!("标签：{}", blocked_tags.join("、"))
-            } else {
-                String::new()
-            };
+            let mut reasons = Vec::new();
+            if let Some(reason) = type_block_reason(&config, info) {
+                reasons.push(reason.to_string());
+            }
+            if key_blocked {
+                reasons.push("单独禁用".to_string());
+            }
+            if !blocked_tags.is_empty() {
+                reasons.push(format!("标签：{}", blocked_tags.join("、")));
+            }
             render::MemeListItem {
                 label: first_keyword(info),
                 key: info.key.clone(),
-                disabled: key_blocked || !blocked_tags.is_empty(),
-                reason,
+                disabled: !reasons.is_empty(),
+                reason: reasons.join("；"),
             }
         })
         .collect::<Vec<_>>();
@@ -400,6 +401,11 @@ async fn template_detail(
         .await?;
         return Ok(());
     };
+    if let Some(reason) = type_block_reason(&config, info) {
+        bot.send(format!("表情 {} 当前已禁用：{reason}。", info.key))
+            .await?;
+        return Ok(());
+    }
     let (key_blocked, blocked) = {
         let settings = lock_read(&state.tags);
         (
@@ -824,7 +830,7 @@ async fn list_tags(
         }
     };
     let settings = lock_read(&state.tags).clone();
-    let available_keys = visible_infos(state, infos.as_slice())
+    let available_keys = visible_infos(state, infos.as_slice(), &config)
         .into_iter()
         .map(|info| info.key)
         .collect::<std::collections::HashSet<_>>();
@@ -945,7 +951,7 @@ async fn search_memes(
             return Ok(());
         }
     };
-    let infos = visible_infos(state, infos.as_slice());
+    let infos = visible_infos(state, infos.as_slice(), &config);
     let keys = if backend == Backend::Python {
         let query = query.to_lowercase();
         infos
@@ -1032,7 +1038,7 @@ async fn random_meme(
             return Ok(());
         }
     };
-    let infos = visible_infos(state, all_infos.as_slice());
+    let infos = visible_infos(state, all_infos.as_slice(), &config);
 
     let raw = data.args.trim();
     if let Some(word) = blocked_word(&config, raw) {
@@ -1963,12 +1969,36 @@ async fn save_tag_settings(state: &MemesState, context: &PluginContext) -> Resul
     Ok(())
 }
 
-fn visible_infos(state: &MemesState, infos: &[MemeInfo]) -> Vec<MemeInfo> {
+fn meme_kind(info: &MemeInfo) -> &'static str {
+    if info.params.max_images == 0 {
+        "纯文字表情"
+    } else if info.params.max_texts == 0 {
+        "纯图片表情"
+    } else {
+        "图文混合表情"
+    }
+}
+
+fn type_block_reason(config: &Config, info: &MemeInfo) -> Option<&'static str> {
+    let enabled = match meme_kind(info) {
+        "纯文字表情" => config.enable_text_memes,
+        "纯图片表情" => config.enable_image_memes,
+        _ => config.enable_mixed_memes,
+    };
+    (!enabled).then_some(match meme_kind(info) {
+        "纯文字表情" => "纯文字表情已在控制台关闭",
+        "纯图片表情" => "纯图片表情已在控制台关闭",
+        _ => "图文混合表情已在控制台关闭",
+    })
+}
+
+fn visible_infos(state: &MemesState, infos: &[MemeInfo], config: &Config) -> Vec<MemeInfo> {
     let settings = lock_read(&state.tags);
     infos
         .iter()
         .filter(|info| {
-            !settings.is_key_disabled(&info.key)
+            type_block_reason(config, info).is_none()
+                && !settings.is_key_disabled(&info.key)
                 && !info.tags.iter().any(|tag| settings.is_disabled(tag))
         })
         .cloned()
@@ -2527,6 +2557,9 @@ mod tests {
         assert_eq!(config.command_prefix, "");
         assert!(config.allow_message_images);
         assert!(config.allow_reply_images);
+        assert!(config.enable_text_memes);
+        assert!(config.enable_image_memes);
+        assert!(config.enable_mixed_memes);
         assert_eq!(config.blocked_words, "傻逼");
     }
 
@@ -2585,6 +2618,29 @@ mod tests {
                 .iter()
                 .any(|text| text.contains("已启用标签"))
         );
+    }
+
+    #[tokio::test]
+    async fn meme_type_switches_filter_templates() {
+        let mock = start_mock().await;
+        let (_host, plugin) = loaded_plugin(&mock.base_url).await;
+        let context = plugin.state.runtime.context().unwrap();
+        let config = context.typed_config::<Config>().unwrap();
+        let infos = load_infos(&plugin.state, &context, &config).await.unwrap();
+        assert!(infos.iter().any(|info| meme_kind(info) == "纯文字表情"));
+        assert!(infos.iter().any(|info| meme_kind(info) == "纯图片表情"));
+
+        let mut without_text = config.clone();
+        without_text.enable_text_memes = false;
+        let visible = visible_infos(&plugin.state, infos.as_slice(), &without_text);
+        assert!(!visible.iter().any(|info| info.key == "test"));
+        assert!(visible.iter().any(|info| info.key == "needimage"));
+
+        let mut without_image = config;
+        without_image.enable_image_memes = false;
+        let visible = visible_infos(&plugin.state, infos.as_slice(), &without_image);
+        assert!(visible.iter().any(|info| info.key == "test"));
+        assert!(!visible.iter().any(|info| info.key == "needimage"));
     }
 
     #[tokio::test]

@@ -37,6 +37,9 @@ Nuono 表情包制作插件，对接 meme-generator 的 HTTP API，支持 Python
 | allow_message_images | true | 是否读取用户消息体里的图片 |
 | allow_reply_images | true | 是否读取引用/回复消息里的图片 |
 | blocked_words | 傻逼 | 输入文字黑名单，逗号/空格分隔；命中后拒绝绘制 |
+| enable_text_memes | true | 是否启用纯文字表情 |
+| enable_image_memes | true | 是否启用纯图片表情 |
+| enable_mixed_memes | true | 是否启用图文混合表情 |
 
 ## 指令
 
@@ -149,6 +152,7 @@ Nuono 表情包制作插件，对接 meme-generator 的 HTTP API，支持 Python
 - Python 版只支持生成，不支持图片操作/GIF 编辑；Rust 版才提供 `/tools/image_operations`。
 - `auto` 会优先选择 Rust 版，这样图片操作可用；如果只有 Python 版，会自动回退到 Python。
 - `allow_message_images` / `allow_reply_images` 只控制制作和随机表情的取图；图片操作命令仍然读取用户明确发送/引用的图片。
+- `enable_text_memes` / `enable_image_memes` / `enable_mixed_memes` 控制三类模板是否出现在制作、列表、搜索、随机、详情中。
 - QQ 官方图片下载失败时会尝试直接用 HTTP 下载一次；仍失败才提示读取失败。
 - 自动安装跟随最新正式 Release；GitHub API 不可用时回退 v0.2.3，可通过删除数据目录中的版本标记重新安装。
 - 缓存保存在内存中，重启宿主后重新拉取；修改配置会清空后端和表情缓存。

@@ -222,6 +222,9 @@ fn sections() -> Vec<(&'static str, Vec<(&'static str, &'static str)>)> {
                 ("auto_install = true", "本机 Rust 服务不可用时自动下载启动"),
                 ("auto_avatar = true", "图片不足时用发送者头像补位"),
                 ("command_prefix", "制作表情前缀，默认为空"),
+                ("enable_text_memes", "是否启用纯文字表情"),
+                ("enable_image_memes", "是否启用纯图片表情"),
+                ("enable_mixed_memes", "是否启用图文混合表情"),
             ],
         ),
     ]
