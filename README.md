@@ -31,7 +31,7 @@ Nuono 表情包制作插件，对接 meme-generator 的 HTTP API，支持 Python
 | api_url | http://127.0.0.1:2233 | meme-generator 服务地址 |
 | api_type | auto | auto=自动探测；py=Python 版；rs=Rust 版 |
 | timeout_secs | 60 | 单次 API 请求超时，5-180 秒 |
-| list_limit | 60 | 表情列表最多显示多少个关键词 |
+| list_limit | 60 | 标签列表最多显示多少个标签 |
 | auto_install | true | 本机服务不可达时自动下载并启动 Rust 版（Python 版请手动部署） |
 | auto_avatar | true | 图片不足时用发送者头像补位 |
 | command_prefix | 空 | 制作表情的前缀；留空直接发关键词，设置“表情”后可发 表情爱丽丝说 |
@@ -42,8 +42,8 @@ Nuono 表情包制作插件，对接 meme-generator 的 HTTP API，支持 Python
 
 | 指令 | 说明 |
 | --- | --- |
-| 表情列表 | 服务端表情关键词 |
-| 表情用法 | 查看完整指令帮助 |
+| 表情列表 | 绘制全部表情总览图（可禁用/标签禁用全部显示） |
+| 表情帮助 / 表情用法 | 绘制完整指令帮助图 |
 | [前缀]<关键词/快捷指令> [选项] [文字] | 制作表情；前缀默认空，可设置“表情” |
 | 表情详情 <关键词> | 图片/文字数量、默认文字、标签 |
 | 表情搜索 <关键词> | 服务端搜索 |
@@ -70,6 +70,13 @@ Nuono 表情包制作插件，对接 meme-generator 的 HTTP API，支持 Python
     表情爱丽丝说 你好
     表情 anan_say --expression happy 你好
     表情详情 摸
+
+### 帮助与总览图
+
+- `表情列表` 会生成一张 1200px 宽的总览图，包含全部表情，不截断；分为“可用”和“标签禁用”两段。
+- `表情帮助`、`插件帮助`、`表情用法` 会生成帮助图，列出所有指令、选项、标签管理和图片工具。
+- 图片使用内置 Noto Sans CJK 字体，Windows/Linux/macOS 都能正常显示中文。
+- 总览图会随表情数量增高，数量很多时图片会较长；这是为了完整显示所有条目。
 
 ### 选项与快捷指令
 
@@ -154,7 +161,7 @@ Nuono 表情包制作插件，对接 meme-generator 的 HTTP API，支持 Python
 
 ## 许可证
 
-GPL-3.0-only，完整文本见 LICENSE。插件与 Nuono 宿主静态链接；meme-generator 作为独立服务运行，其自身许可证不受本插件影响。
+GPL-3.0-only，完整文本见 LICENSE。插件与 Nuono 宿主静态链接；meme-generator 作为独立服务运行，其自身许可证不受本插件影响。内置 Noto Sans CJK 字体按 SIL Open Font License 1.1 使用，许可证见 `assets/fonts/LICENSE-NotoSansCJK.txt`。
 
 ## 致谢
 

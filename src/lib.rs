@@ -9,6 +9,7 @@ mod args;
 mod config;
 mod generator;
 mod inputs;
+mod render;
 #[cfg(test)]
 mod test_support;
 
@@ -34,7 +35,7 @@ const HELP: &str = "表情包制作（meme-generator API）
 图片表情：把图片和指令放在同一条消息里发送；支持 @用户、自己、回复图片。
 图片不足时自动用发送者头像补位；文字不足时使用模板默认文字。
 后端：api_type 支持 auto / py / rs；Python 与 Rust 版 meme-generator 均可，图片操作仅 Rust 版支持。
-发送「表情列表」查看关键词；「表情搜索 <词>」查找；「表情详情 <关键词>」查看选项和快捷指令。
+发送「表情列表」绘制全部表情总览；「表情帮助」绘制本帮助图；「表情搜索 <词>」查找；「表情详情 <关键词>」查看选项和快捷指令。
 「标签列表」查看标签；管理员可用「禁用标签 <标签>」「启用标签 <标签>」按标签禁用表情。
 发送「图片操作」查看翻转、缩放、裁剪、拼接和 GIF 编辑。";
 
@@ -42,13 +43,17 @@ const RESERVED_COMMANDS: &[&str] = &[
     "表情列表",
     "表情包列表",
     "meme列表",
-    "表情帮助",
+    "表情包制作",
     "表情详情",
     "meme详情",
     "表情说明",
+    "表情示例",
+    "查看表情",
     "表情搜索",
     "meme搜索",
     "搜索表情",
+    "表情查找",
+    "表情查询",
     "随机表情",
     "随机meme",
     "随机表情包",
@@ -61,11 +66,15 @@ const RESERVED_COMMANDS: &[&str] = &[
     "标签列表",
     "标签禁用列表",
     "meme更新",
+    "重载表情",
     "图片操作",
     "图片工具",
     "表情用法",
     "meme用法",
     "制作帮助",
+    "表情帮助",
+    "插件帮助",
+    "meme帮助",
     "水平翻转",
     "左翻",
     "右翻",
@@ -115,6 +124,26 @@ struct Memes {
     state: Arc<MemesState>,
 }
 
+fn add_reply_context(event: &Event<'_>, mut response: PluginResponse) -> PluginResponse {
+    if let PluginResponse::Reply(action) = &mut response {
+        let raw = event.raw();
+        if let Some(message_id) = raw
+            .get("msg_id")
+            .or_else(|| raw.get("message_id"))
+            .and_then(Value::as_str)
+        {
+            action["params"]["message_id"] = Value::String(message_id.to_string());
+        }
+        if let Some(event_id) = raw.get("event_id").and_then(Value::as_str) {
+            action["params"]["event_id"] = Value::String(event_id.to_string());
+        }
+        if let Some(target_type) = raw.get("qq_target_type").and_then(Value::as_str) {
+            action["params"]["qq_target_type"] = Value::String(target_type.to_string());
+        }
+    }
+    response
+}
+
 async fn handle_make(
     bot: &Bot,
     event: &Event<'_>,
@@ -134,7 +163,10 @@ async fn handle_make(
         Err(error) => {
             tracing::warn!(error = %error, "读取表情列表失败");
             if report_errors {
-                return Ok(event.reply_text(error.user_message(&config.api_url)));
+                return Ok(add_reply_context(
+                    event,
+                    event.reply_text(error.user_message(&config.api_url)),
+                ));
             }
             return Ok(PluginResponse::Continue);
         }
@@ -144,7 +176,9 @@ async fn handle_make(
     let resolved = match args::resolve(infos.as_slice(), args) {
         Ok(Some(resolved)) => resolved,
         Ok(None) => return Ok(PluginResponse::Continue),
-        Err(message) => return Ok(event.reply_text(message)),
+        Err(message) => {
+            return Ok(add_reply_context(event, event.reply_text(message)));
+        }
     };
     let info = resolved.info.clone();
     let mut texts = resolved.texts;
@@ -153,7 +187,9 @@ async fn handle_make(
     let mut sources = inputs::current_image_sources(event);
     match inputs::reply_image_sources(bot, event).await {
         Ok(reply_sources) => sources.extend(reply_sources),
-        Err(message) => return Ok(event.reply_text(message)),
+        Err(message) => {
+            return Ok(add_reply_context(event, event.reply_text(message)));
+        }
     }
     match prepare_meme(
         bot,
@@ -171,28 +207,64 @@ async fn handle_make(
     )
     .await?
     {
-        MemeOutcome::Image(bytes) => {
-            Ok(event.reply_image(format!("base64://{}", STANDARD.encode(bytes))))
-        }
-        MemeOutcome::Text(message) => Ok(event.reply_text(message)),
+        MemeOutcome::Image(bytes) => Ok(add_reply_context(
+            event,
+            event.reply(MessageSegment::image(format!(
+                "base64://{}",
+                STANDARD.encode(bytes)
+            ))),
+        )),
+        MemeOutcome::Text(message) => Ok(add_reply_context(event, event.reply_text(message))),
     }
 }
 
 #[nuono_command(
     pattern = "表情用法",
     aliases = ["meme用法", "制作帮助"],
-    description = "查看表情包插件的完整用法",
+    description = "绘制表情包插件帮助图",
     usage = "表情用法"
 )]
-async fn meme_usage(bot: &Bot, _event: &Event<'_>, _data: MatchData) -> Result<()> {
-    bot.send(HELP).await?;
+async fn meme_usage(
+    bot: &Bot,
+    _event: &Event<'_>,
+    _data: MatchData,
+    state: &MemesState,
+) -> Result<()> {
+    send_help_image(bot, state).await
+}
+
+#[nuono_command(
+    pattern = "表情帮助",
+    aliases = ["插件帮助", "meme帮助"],
+    description = "绘制表情包插件帮助图",
+    usage = "表情帮助"
+)]
+async fn meme_help(
+    bot: &Bot,
+    _event: &Event<'_>,
+    _data: MatchData,
+    state: &MemesState,
+) -> Result<()> {
+    send_help_image(bot, state).await
+}
+
+async fn send_help_image(bot: &Bot, state: &MemesState) -> Result<()> {
+    let context = state.runtime.context()?;
+    let config = context.typed_config::<Config>()?;
+    match render::render_help_png(&config.command_prefix) {
+        Ok(png) => bot.send_image(png).await?,
+        Err(error) => {
+            tracing::warn!(error = %error, "渲染帮助图失败，回退文本");
+            bot.send(HELP).await?;
+        }
+    }
     Ok(())
 }
 
 #[nuono_command(
     pattern = "表情列表",
-    aliases = ["表情包列表", "meme列表", "表情帮助"],
-    description = "列出 meme-generator 服务上的表情关键词",
+    aliases = ["表情包列表", "meme列表", "表情包制作"],
+    description = "绘制全部表情总览图",
     usage = "表情列表"
 )]
 async fn list_templates(
@@ -211,47 +283,53 @@ async fn list_templates(
             return Ok(());
         }
     };
-
-    let all_total = infos.len();
-    let infos = visible_infos(state, infos.as_slice());
-    let mut keywords = infos.iter().map(first_keyword).collect::<Vec<_>>();
-    keywords.sort();
-    keywords.dedup();
-    if keywords.is_empty() {
-        let text = if all_total == 0 {
-            "表情生成服务返回 0 个表情，请检查 meme-generator 的表情资源。".to_string()
-        } else {
-            format!("服务端有 {all_total} 个表情，但全部表情都被标签禁用。发送「标签列表」查看。")
-        };
-        bot.send(text).await?;
+    if infos.is_empty() {
+        bot.send("表情生成服务返回 0 个表情，请检查 meme-generator 的表情资源。")
+            .await?;
         return Ok(());
     }
-
-    let total = infos.len();
-    let backend_label = lock_read(&state.backend).map(Backend::label).unwrap_or("?");
-    let keyword_count = keywords.len();
-    let limit = config.list_limit();
-    let shown = keywords
+    let settings = lock_read(&state.tags).clone();
+    let items = infos
         .iter()
-        .take(limit)
-        .cloned()
-        .collect::<Vec<_>>()
-        .join("、");
-    let tail = if keyword_count > limit {
-        format!("\n……仅显示前 {limit} 个关键词，发送「表情搜索 <关键词>」查找。")
-    } else {
-        String::new()
-    };
-    let text = format!(
-        "服务端共 {total} 个表情（{backend_label} 后端），关键词：\n{shown}{tail}\n\n用法：<关键词> [选项] [文字1|文字2]\n图片表情：把图片和指令放在同一条消息。\n表情详情 <关键词> 查看参数；标签列表 查看标签；表情更新 刷新列表。"
-    );
-    bot.send(text).await?;
+        .map(|info| {
+            let blocked_tags = info
+                .tags
+                .iter()
+                .filter(|tag| settings.is_disabled(tag))
+                .cloned()
+                .collect::<Vec<_>>();
+            render::MemeListItem {
+                label: first_keyword(info),
+                key: info.key.clone(),
+                disabled: !blocked_tags.is_empty(),
+                reason: if blocked_tags.is_empty() {
+                    String::new()
+                } else {
+                    format!("标签：{}", blocked_tags.join("、"))
+                },
+            }
+        })
+        .collect::<Vec<_>>();
+    let backend = lock_read(&state.backend).map(Backend::label).unwrap_or("?");
+    match render::render_meme_list_png(&items, backend) {
+        Ok(png) => {
+            bot.send_image(png).await?;
+        }
+        Err(error) => {
+            tracing::warn!(error = %error, "渲染表情总览失败");
+            bot.send(format!(
+                "表情总览渲染失败：{error:#}。共 {} 个表情。",
+                infos.len()
+            ))
+            .await?;
+        }
+    }
     Ok(())
 }
 
 #[nuono_command(
     pattern = "表情详情",
-    aliases = ["meme详情", "表情说明"],
+    aliases = ["meme详情", "表情说明", "表情示例", "查看表情"],
     description = "查看某个表情的参数和默认文字",
     usage = "表情详情 <关键词>"
 )]
@@ -590,7 +668,7 @@ fn parse_tags(raw: &str) -> Vec<String> {
 
 #[nuono_command(
     pattern = "表情搜索",
-    aliases = ["meme搜索", "搜索表情"],
+    aliases = ["meme搜索", "搜索表情", "表情查找", "表情查询"],
     description = "在 meme-generator 中搜索表情",
     usage = "表情搜索 <关键词>"
 )]
@@ -786,7 +864,7 @@ async fn random_meme(
 
 #[nuono_command(
     pattern = "表情更新",
-    aliases = ["刷新表情", "meme更新"],
+    aliases = ["刷新表情", "meme更新", "重载表情"],
     description = "刷新 meme-generator 的表情列表",
     usage = "表情更新"
 )]
@@ -1858,9 +1936,21 @@ impl Plugin for Memes {
         };
         let explicit_prefix = !config.command_prefix.trim().is_empty();
         if rest.is_empty() {
-            if explicit_prefix && let Some(bot) = context.bot() {
-                bot.send(HELP).await?;
-                return Ok(PluginResponse::Stop);
+            if explicit_prefix {
+                let prefix = &config.command_prefix;
+                return match render::render_help_png(prefix) {
+                    Ok(png) => Ok(add_reply_context(
+                        event,
+                        event.reply(MessageSegment::image(format!(
+                            "base64://{}",
+                            STANDARD.encode(png)
+                        ))),
+                    )),
+                    Err(error) => {
+                        tracing::warn!(error = %error, "渲染帮助图失败，回退文本");
+                        Ok(add_reply_context(event, event.reply_text(HELP)))
+                    }
+                };
             }
             return Ok(PluginResponse::Continue);
         }
@@ -1873,7 +1963,10 @@ impl Plugin for Memes {
             }
             if let Err(error) = generator::ensure(&self.state.generator, &context, &config).await {
                 tracing::warn!(error = %error, "自动准备 meme-generator 失败");
-                return Ok(event.reply_text(format!("自动准备 meme-generator 失败：{error:#}")));
+                return Ok(add_reply_context(
+                    event,
+                    event.reply_text(format!("自动准备 meme-generator 失败：{error:#}")),
+                ));
             }
         }
         let response = handle_make(
@@ -1887,9 +1980,12 @@ impl Plugin for Memes {
         )
         .await?;
         if explicit_prefix && matches!(response, PluginResponse::Continue) {
-            return Ok(event.reply_text(format!(
-                "没找到表情「{rest}」。发送「表情列表」查看关键词，或「表情搜索 <词>」查找。"
-            )));
+            return Ok(add_reply_context(
+                event,
+                event.reply_text(format!(
+                    "没找到表情「{rest}」。发送「表情列表」查看全部表情，或「表情搜索 <词>」查找。"
+                )),
+            ));
         }
         Ok(response)
     }
@@ -1987,6 +2083,46 @@ mod tests {
             .collect()
     }
 
+    #[tokio::test]
+    async fn direct_make_keeps_qq_openid_in_image_action() {
+        let mock = start_mock().await;
+        let (_host, plugin) = loaded_plugin(&mock.base_url).await;
+        let test = TestBot::new().in_private(789);
+        let raw = json!({
+            "post_type": "message",
+            "user_id": "789BBEAE7C5853743BEDC07EEFF3B37E",
+            "message_type": "private",
+            "raw_message": "测试 上句",
+            "self_id": 102679542,
+            "msg_id": "qq-msg-1",
+            "event_id": "qq-event-1"
+        });
+        let event = Event::new(&raw);
+        let context = plugin.state.runtime.context().unwrap();
+        let config = context.typed_config::<Config>().unwrap();
+        let response = handle_make(
+            test.bot(),
+            &event,
+            "测试 上句",
+            &plugin.state,
+            &context,
+            &config,
+            true,
+        )
+        .await
+        .unwrap();
+        let PluginResponse::Reply(action) = response else {
+            panic!("expected image reply");
+        };
+        assert_eq!(
+            action["params"]["user_id"],
+            "789BBEAE7C5853743BEDC07EEFF3B37E"
+        );
+        assert_eq!(action["params"]["message"][0]["type"], "image");
+        assert_eq!(action["params"]["message_id"], "qq-msg-1");
+        assert_eq!(action["params"]["event_id"], "qq-event-1");
+    }
+
     #[test]
     fn image_reply_keeps_qq_openid_string() {
         let raw = json!({
@@ -2033,6 +2169,7 @@ mod tests {
             "随机表情",
             "表情更新",
             "表情用法",
+            "表情帮助",
             "禁用标签",
             "启用标签",
             "标签列表",
@@ -2064,9 +2201,7 @@ mod tests {
 
         test.clear();
         call_with_args(&test, &plugin, "表情列表", "", "表情列表").await;
-        let texts = test.sent_texts();
-        assert!(texts.iter().any(|text| text.contains("要图")));
-        assert!(!texts.iter().any(|text| text.contains("测试")));
+        assert_eq!(image_messages(&test).len(), 1);
 
         let payloads = call_make(&test, &plugin, "测试 上句", "测试 上句").await;
         assert!(payloads.is_empty());
@@ -2088,11 +2223,14 @@ mod tests {
         let raw = group_event(123, 456, "表情列表");
         test.call_command(&plugin, "表情列表", &raw).await.unwrap();
 
-        let texts = test.sent_texts();
-        assert_eq!(texts.len(), 1);
-        assert!(texts[0].contains("服务端共 2 个表情"));
-        assert!(texts[0].contains("测试"));
-        assert!(texts[0].contains("要图"));
+        let images = image_messages(&test);
+        assert_eq!(images.len(), 1);
+        assert!(images[0].contains("base64://iVBORw0KGgo"));
+
+        test.clear();
+        let raw = group_event(123, 456, "表情帮助");
+        test.call_command(&plugin, "表情帮助", &raw).await.unwrap();
+        assert_eq!(image_messages(&test).len(), 1);
     }
 
     #[tokio::test]
@@ -2386,7 +2524,13 @@ mod live_tests {
 
         let raw = group_event(123, 456, "表情列表");
         test.call_command(&plugin, "表情列表", &raw).await.unwrap();
-        assert!(test.sent_texts()[0].contains("服务端共"));
+        let list_images = test.sent_messages();
+        assert_eq!(list_images.len(), 1);
+        assert!(
+            nuono_plugin::serde_json::to_string(&list_images[0])
+                .unwrap()
+                .contains("base64://iVBORw0KGgo")
+        );
 
         test.clear();
         let raw = group_event(123, 456, "anan_say 插件测试");

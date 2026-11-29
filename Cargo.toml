@@ -15,9 +15,11 @@ crate-type = ["rlib"]
 
 [dependencies]
 nuono-plugin = { path = "../../crates/nuono-plugin" }
+ab_glyph = "0.2"
 anyhow = "1"
 base64 = "0.23"
 hex = "0.4"
+image = { version = "0.25", default-features = false, features = ["png"] }
 regex = "1.10"
 reqwest = { version = "0.13", default-features = false, features = ["json", "query", "multipart"] }
 serde = { version = "1", features = ["derive"] }
