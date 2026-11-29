@@ -482,7 +482,7 @@ async fn template_detail(
                     preview_texts.push("示例文字".to_string());
                 }
                 preview_texts.truncate(info.params.max_texts);
-                let blank = match render::blank_png(512, 512) {
+                let blank = match render::blank_png(8, 8) {
                     Ok(blank) => blank,
                     Err(error) => {
                         preview_error = Some(error.to_string());
@@ -547,26 +547,19 @@ fn describe_option(option: &api::MemeOption) -> String {
     format!("{flag}{kind}{default}{description}")
 }
 
-fn can_manage_tags(event: &Event<'_>) -> bool {
-    event.group_id().is_none() || matches!(event.sender_role(), "owner" | "admin")
-}
-
 #[nuono_command(
     pattern = "禁用标签",
     aliases = ["关闭标签"],
+    permission = "bot_admin",
     description = "按标签禁用一批表情",
     usage = "禁用标签 <标签1,标签2>"
 )]
 async fn disable_tags(
     bot: &Bot,
-    event: &Event<'_>,
+    _event: &Event<'_>,
     data: MatchData,
     state: &MemesState,
 ) -> Result<()> {
-    if !can_manage_tags(event) {
-        bot.send("仅群管理员或私聊用户可以管理标签。").await?;
-        return Ok(());
-    }
     let Some((context, config)) = ready(bot, state).await? else {
         return Ok(());
     };
@@ -638,19 +631,16 @@ async fn disable_tags(
 #[nuono_command(
     pattern = "启用标签",
     aliases = ["开启标签"],
+    permission = "bot_admin",
     description = "恢复被标签禁用的表情",
     usage = "启用标签 <标签1,标签2>"
 )]
 async fn enable_tags(
     bot: &Bot,
-    event: &Event<'_>,
+    _event: &Event<'_>,
     data: MatchData,
     state: &MemesState,
 ) -> Result<()> {
-    if !can_manage_tags(event) {
-        bot.send("仅群管理员或私聊用户可以管理标签。").await?;
-        return Ok(());
-    }
     let Some((context, _config)) = ready(bot, state).await? else {
         return Ok(());
     };
@@ -684,19 +674,16 @@ async fn enable_tags(
 #[nuono_command(
     pattern = "禁用表情",
     aliases = ["禁用单个表情"],
+    permission = "bot_admin",
     description = "禁用单个表情",
     usage = "禁用表情 <名称>"
 )]
 async fn disable_meme(
     bot: &Bot,
-    event: &Event<'_>,
+    _event: &Event<'_>,
     data: MatchData,
     state: &MemesState,
 ) -> Result<()> {
-    if !can_manage_tags(event) {
-        bot.send("仅群管理员或私聊用户可以管理表情。").await?;
-        return Ok(());
-    }
     let query = data.args.trim();
     if query.is_empty() {
         bot.send("用法：禁用表情 <表情名称>").await?;
@@ -742,19 +729,16 @@ async fn disable_meme(
 #[nuono_command(
     pattern = "启用表情",
     aliases = ["启用单个表情"],
+    permission = "bot_admin",
     description = "恢复单个被禁用的表情",
     usage = "启用表情 <名称>"
 )]
 async fn enable_meme(
     bot: &Bot,
-    event: &Event<'_>,
+    _event: &Event<'_>,
     data: MatchData,
     state: &MemesState,
 ) -> Result<()> {
-    if !can_manage_tags(event) {
-        bot.send("仅群管理员或私聊用户可以管理表情。").await?;
-        return Ok(());
-    }
     let query = data.args.trim();
     if query.is_empty() {
         bot.send("用法：启用表情 <表情名称>").await?;

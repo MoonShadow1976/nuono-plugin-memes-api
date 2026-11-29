@@ -194,7 +194,7 @@ fn sections() -> Vec<(&'static str, Vec<(&'static str, &'static str)>)> {
             ],
         ),
         (
-            "标签管理（私聊 / 群管理员）",
+            "标签管理（bot_admin）",
             vec![
                 (
                     "禁用标签 <标签1,标签2>",
