@@ -204,14 +204,12 @@ async fn handle_make(
     let mut texts = resolved.texts;
     let avatars = avatars_for_texts(event, &mut texts);
     fill_texts_from_mentions(event, &info, &mut texts);
-    let mut sources = inputs::current_image_sources(event);
-    sources.extend(inputs::quoted_image_sources(event));
-    match inputs::reply_image_sources(bot, event).await {
-        Ok(reply_sources) => sources.extend(reply_sources),
+    let sources = match inputs::ordered_image_sources(bot, event).await {
+        Ok(sources) => sources,
         Err(message) => {
             return Ok(add_reply_context(event, event.reply_text(message)));
         }
-    }
+    };
     match prepare_meme(
         bot,
         event,
@@ -1024,15 +1022,13 @@ async fn random_meme(
     let infos = visible_infos(state, all_infos.as_slice());
 
     let raw = data.args.trim();
-    let mut sources = inputs::current_image_sources(event);
-    sources.extend(inputs::quoted_image_sources(event));
-    match inputs::reply_image_sources(bot, event).await {
-        Ok(reply_sources) => sources.extend(reply_sources),
+    let sources = match inputs::ordered_image_sources(bot, event).await {
+        Ok(sources) => sources,
         Err(message) => {
             bot.send(message).await?;
             return Ok(());
         }
-    }
+    };
 
     let mut candidates = Vec::new();
     for info in infos.iter() {
@@ -1598,15 +1594,13 @@ async fn operation_images(
     event: &Event<'_>,
     context: &PluginContext,
 ) -> Result<Option<Vec<Vec<u8>>>> {
-    let mut sources = inputs::current_image_sources(event);
-    sources.extend(inputs::quoted_image_sources(event));
-    match inputs::reply_image_sources(bot, event).await {
-        Ok(reply_sources) => sources.extend(reply_sources),
+    let sources = match inputs::ordered_image_sources(bot, event).await {
+        Ok(sources) => sources,
         Err(message) => {
             bot.send(message).await?;
             return Ok(None);
         }
-    }
+    };
     match inputs::read_images(bot, event, context, &sources).await {
         Ok(images) => Ok(Some(images.into_iter().map(|image| image.data).collect())),
         Err(message) => {
@@ -2397,6 +2391,36 @@ mod tests {
         assert_eq!(
             inputs::quoted_image_sources(&event),
             vec!["https://example.invalid/quoted.png".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn quoted_image_outranks_current_message_image() {
+        let raw = json!({
+            "message": [
+                {"type": "image", "data": {"url": "https://example.invalid/current.png"}}
+            ],
+            "raw": {
+                "msg_elements": [
+                    {
+                        "attachments": [
+                            {"content_type": "image/png", "url": "https://example.invalid/quoted.png"}
+                        ]
+                    }
+                ]
+            }
+        });
+        let event = Event::new(&raw);
+        let test = TestBot::new();
+        let sources = inputs::ordered_image_sources(test.bot(), &event)
+            .await
+            .unwrap();
+        assert_eq!(
+            sources,
+            vec![
+                "https://example.invalid/quoted.png".to_string(),
+                "https://example.invalid/current.png".to_string()
+            ]
         );
     }
 

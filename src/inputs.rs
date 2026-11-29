@@ -100,6 +100,19 @@ fn collect_quoted_images(value: &Value, sources: &mut Vec<String>, depth: usize)
     }
 }
 
+/// 按「引用/回复图片 > 当前消息图片」组装，最后才由调用方追加头像。
+pub(crate) async fn ordered_image_sources(
+    bot: &Bot,
+    event: &Event<'_>,
+) -> std::result::Result<Vec<String>, String> {
+    let mut sources = quoted_image_sources(event);
+    sources.extend(reply_image_sources(bot, event).await?);
+    sources.extend(current_image_sources(event));
+    let mut seen = std::collections::HashSet::new();
+    sources.retain(|source| seen.insert(source.clone()));
+    Ok(sources)
+}
+
 /// 当前消息引用的被回复消息 ID。
 pub(crate) fn reply_message_id(event: &Event<'_>) -> Option<String> {
     if let Some(domain) = event.domain_event()
