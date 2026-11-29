@@ -1,6 +1,6 @@
 [package]
 name = "nuono-plugin-memes-api"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2024"
 publish = false
 authors = ["MoonShadow1976"]
@@ -9,6 +9,8 @@ license = "GPL-3.0-only"
 repository = "https://github.com/MoonShadow1976/nuono-plugin-memes-api"
 
 [package.metadata.nuono]
+kind = "plugin"
+id = "nuono-plugin-memes-api"
 name = "表情包制作"
 
 [workspace]
@@ -22,7 +24,7 @@ ab_glyph = "0.2"
 anyhow = "1"
 base64 = "0.23"
 hex = "0.4"
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 regex = "1.10"
 reqwest = { version = "0.13", default-features = false, features = ["json", "query", "multipart"] }
 serde = { version = "1", features = ["derive"] }
