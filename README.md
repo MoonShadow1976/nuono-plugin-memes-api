@@ -88,8 +88,9 @@ Nuono 表情包制作插件，对接 meme-generator 的 HTTP API，支持 Python
 
 ### 选项与快捷指令
 
-- 选项来自模板的 params.options，例如 --expression happy、-e happy、--circle、--circle=false。
-- 选项可以放在文字前或后；-- 之后的内容全部按文字处理。
+- 选项来自模板的 params.options，例如 `--expression happy`、`-e happy`、`--circle`、`--circle=false`。
+- 选项前缀 `-`/`--` 可以省略：`对称 上`、`对称 top` 与 `对称 -上`、`对称 --top` 等价；带值选项写成 `对称 direction top` 或 `对称 direction=top`。所有模板选项和 `parser_flags` 里的别名都支持省略前缀。
+- 选项可以放在文字前或后；`--` 之后的词全部按文字处理，例如 `测试 -- 上` 会发送文字“上”。
 - 未知长选项、非法枚举值或越界数字会直接提示，不会把错误参数发给服务端。
 - 快捷指令（shortcut）是模板预置的别名/正则，例如 爱丽丝说、一直一直、低情商xx高情商xx；直接发送即可。Python 版 shortcut 的 args 也会作为预置参数应用。
 - Python 版的 options 从 params_type.args_type.parser_options 归一化；Rust 版从 params.options 读取。

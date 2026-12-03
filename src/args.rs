@@ -1,6 +1,7 @@
 //! 表情参数与快捷指令解析。
 //!
 //! 普通关键词后面可以跟模板声明的 options，例如 --expression happy；
+//! 选项前缀 -/-- 可省略，直接写选项名或别名即可，例如 对称 上、对称 direction top。
 //! shortcut 则是一个预先绑定模板、文字和 options 的正则/字面量入口。
 
 use std::collections::HashMap;
@@ -128,31 +129,9 @@ pub fn parse_for_info(info: &MemeInfo, raw: &str) -> Result<ParsedMemeArgs, Stri
                 index += 1;
                 continue;
             };
-
-            if spec.option.is_boolean() {
-                let value = if let Some(inline) = inline {
-                    match inline {
-                        "true" | "1" | "yes" | "on" => true,
-                        "false" | "0" | "no" | "off" => false,
-                        _ => return Err(format!("选项 {} 需要布尔值", spec.option.name())),
-                    }
-                } else {
-                    !matches!(spec.option.default_value(), Some(Value::Bool(true)))
-                };
-                options.insert(spec.option.name().to_string(), Value::Bool(value));
-            } else {
-                let value = if let Some(inline) = inline {
-                    inline.to_string()
-                } else {
-                    index += 1;
-                    tokens
-                        .get(index)
-                        .ok_or_else(|| format!("选项 {} 缺少值", spec.option.name()))?
-                        .to_string()
-                };
-                let value = spec.option.parse_value(&value)?;
-                options.insert(spec.option.name().to_string(), value);
-            }
+            apply_option(spec, inline, &tokens, &mut index, &mut options)?;
+        } else if let Some((spec, inline)) = find_bare_spec(&specs, token) {
+            apply_option(spec, inline, &tokens, &mut index, &mut options)?;
         } else {
             texts.push(token.to_string());
         }
@@ -172,6 +151,70 @@ pub fn parse_for_info(info: &MemeInfo, raw: &str) -> Result<ParsedMemeArgs, Stri
     Ok(ParsedMemeArgs {
         texts,
         options: Value::Object(options),
+    })
+}
+
+fn apply_option(
+    spec: &OptionSpec<'_>,
+    inline: Option<&str>,
+    tokens: &[&str],
+    index: &mut usize,
+    options: &mut Map<String, Value>,
+) -> Result<(), String> {
+    if spec.option.is_boolean() {
+        let value = if let Some(inline) = inline {
+            parse_bool(inline).ok_or_else(|| format!("选项 {} 需要布尔值", spec.option.name()))?
+        } else {
+            !matches!(spec.option.default_value(), Some(Value::Bool(true)))
+        };
+        options.insert(spec.option.name().to_string(), Value::Bool(value));
+    } else {
+        let value = if let Some(inline) = inline {
+            inline.to_string()
+        } else {
+            *index += 1;
+            tokens
+                .get(*index)
+                .ok_or_else(|| format!("选项 {} 缺少值", spec.option.name()))?
+                .to_string()
+        };
+        let value = spec.option.parse_value(&value)?;
+        options.insert(spec.option.name().to_string(), value);
+    }
+    Ok(())
+}
+
+fn parse_bool(value: &str) -> Option<bool> {
+    match value {
+        "true" | "1" | "yes" | "on" => Some(true),
+        "false" | "0" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+/// 不带 -/-- 前缀的选项：精确匹配选项名或 parser_flags 中的别名。
+///
+/// 也接受 name=value 形式；未知的裸词仍然按文字处理。
+fn find_bare_spec<'a, 'b, 't>(
+    specs: &'a [OptionSpec<'b>],
+    token: &'t str,
+) -> Option<(&'a OptionSpec<'b>, Option<&'t str>)> {
+    if let Some(spec) = find_bare_name(specs, token) {
+        return Some((spec, None));
+    }
+    let (name, value) = token.split_once('=')?;
+    if name.is_empty() {
+        return None;
+    }
+    find_bare_name(specs, name).map(|spec| (spec, Some(value)))
+}
+
+fn find_bare_name<'a, 'b>(specs: &'a [OptionSpec<'b>], name: &str) -> Option<&'a OptionSpec<'b>> {
+    specs.iter().find(|spec| {
+        spec.long
+            .iter()
+            .chain(spec.short.iter())
+            .any(|candidate| candidate == name)
     })
 }
 
@@ -409,6 +452,22 @@ mod tests {
                         "name": "circle",
                         "default": false,
                         "parser_flags": {"long": true}
+                    },
+                    {
+                        "type": "integer",
+                        "name": "count",
+                        "default": 1,
+                        "minimum": 1,
+                        "maximum": 9,
+                        "parser_flags": {"long": true}
+                    },
+                    {
+                        "type": "float",
+                        "name": "ratio",
+                        "default": 1.0,
+                        "minimum": 0.1,
+                        "maximum": 2.0,
+                        "parser_flags": {"long": true}
                     }
                 ]
             },
@@ -430,6 +489,85 @@ mod tests {
         .unwrap()
     }
 
+    fn symmetric_info() -> MemeInfo {
+        nuono_plugin::serde_json::from_value(json!({
+            "key": "symmetric",
+            "params": {
+                "min_images": 1,
+                "max_images": 1,
+                "min_texts": 0,
+                "max_texts": 0,
+                "default_texts": [],
+                "options": [
+                    {
+                        "type": "string",
+                        "name": "direction",
+                        "default": "left",
+                        "choices": ["left", "right", "top", "bottom"],
+                        "description": "对称方向",
+                        "parser_flags": {
+                            "short": true,
+                            "long": true,
+                            "short_aliases": [],
+                            "long_aliases": []
+                        }
+                    },
+                    {
+                        "type": "boolean",
+                        "name": "left",
+                        "default": false,
+                        "description": "左",
+                        "parser_flags": {
+                            "short": false,
+                            "long": true,
+                            "short_aliases": ["左"],
+                            "long_aliases": []
+                        }
+                    },
+                    {
+                        "type": "boolean",
+                        "name": "right",
+                        "default": false,
+                        "description": "右",
+                        "parser_flags": {
+                            "short": false,
+                            "long": true,
+                            "short_aliases": ["右"],
+                            "long_aliases": []
+                        }
+                    },
+                    {
+                        "type": "boolean",
+                        "name": "top",
+                        "default": false,
+                        "description": "上",
+                        "parser_flags": {
+                            "short": false,
+                            "long": true,
+                            "short_aliases": ["上"],
+                            "long_aliases": []
+                        }
+                    },
+                    {
+                        "type": "boolean",
+                        "name": "bottom",
+                        "default": false,
+                        "description": "下",
+                        "parser_flags": {
+                            "short": false,
+                            "long": true,
+                            "short_aliases": ["下"],
+                            "long_aliases": []
+                        }
+                    }
+                ]
+            },
+            "keywords": ["对称"],
+            "shortcuts": []
+        }))
+        .unwrap()
+    }
+
     #[test]
     fn parses_options_and_text() {
         let parsed = parse_for_info(&info(), "--expression happy --circle 你好 | 世界").unwrap();
@@ -444,10 +582,81 @@ mod tests {
     }
 
     #[test]
+    fn parses_bare_options_without_prefix() {
+        let parsed = parse_for_info(&info(), "expression happy circle 你好 | 世界").unwrap();
+        assert_eq!(parsed.texts, vec!["你好", "世界"]);
+        assert_eq!(parsed.options["expression"], "happy");
+        assert_eq!(parsed.options["circle"], true);
+
+        let parsed = parse_for_info(&info(), "e normal 文本").unwrap();
+        assert_eq!(parsed.options["expression"], "normal");
+        assert_eq!(parsed.texts, vec!["文本"]);
+
+        let parsed = parse_for_info(&info(), "expression=happy circle=false").unwrap();
+        assert_eq!(parsed.options["expression"], "happy");
+        assert_eq!(parsed.options["circle"], false);
+        assert!(parsed.texts.is_empty());
+
+        let parsed = parse_for_info(&info(), "count 3 ratio 0.5 文本").unwrap();
+        assert_eq!(parsed.options["count"], 3);
+        assert_eq!(parsed.options["ratio"], 0.5);
+        assert_eq!(parsed.texts, vec!["文本"]);
+
+        let parsed = parse_for_info(&info(), "上句 未知=值").unwrap();
+        assert_eq!(parsed.texts, vec!["上句 未知=值"]);
+        assert!(parsed.options.as_object().unwrap().is_empty());
+
+        let parsed = parse_for_info(&info(), "-- expression circle").unwrap();
+        assert_eq!(parsed.texts, vec!["expression circle"]);
+        assert!(parsed.options.as_object().unwrap().is_empty());
+    }
+
+    #[test]
     fn rejects_bad_option_values() {
         assert!(parse_for_info(&info(), "--expression angry").is_err());
         assert!(parse_for_info(&info(), "--expression").is_err());
+        assert!(parse_for_info(&info(), "expression angry").is_err());
+        assert!(parse_for_info(&info(), "expression").is_err());
+        assert!(parse_for_info(&info(), "count 0").is_err());
+        assert!(parse_for_info(&info(), "ratio 3").is_err());
         assert!(parse_for_info(&info(), "--missing value").is_err());
+    }
+
+    #[test]
+    fn matches_symmetric_options_with_and_without_prefix() {
+        let infos = vec![symmetric_info()];
+        for (alias, name) in [
+            ("左", "left"),
+            ("右", "right"),
+            ("上", "top"),
+            ("下", "bottom"),
+        ] {
+            for raw in [
+                format!("对称 -{alias}"),
+                format!("对称 {alias}"),
+                format!("对称 {name}"),
+                format!("对称{name}"),
+            ] {
+                let resolved = resolve(&infos, &raw).unwrap().unwrap();
+                assert_eq!(resolved.info.key, "symmetric");
+                assert_eq!(resolved.options[name], true, "{raw}");
+                assert!(resolved.texts.is_empty(), "{raw}");
+            }
+        }
+
+        let resolved = resolve(&infos, "对称 direction top").unwrap().unwrap();
+        assert_eq!(resolved.options["direction"], "top");
+        assert!(resolved.texts.is_empty());
+
+        let resolved = resolve(&infos, "对称 direction=bottom").unwrap().unwrap();
+        assert_eq!(resolved.options["direction"], "bottom");
+
+        assert!(resolve(&infos, "对称 direction middle").is_err());
+        assert!(resolve(&infos, "对称 direction").is_err());
+
+        let resolved = resolve(&infos, "对称 -- direction").unwrap().unwrap();
+        assert_eq!(resolved.texts, vec!["direction"]);
+        assert!(resolved.options.as_object().unwrap().is_empty());
     }
 
     #[test]

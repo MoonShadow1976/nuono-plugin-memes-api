@@ -188,6 +188,11 @@ fn sections() -> Vec<(&'static str, Vec<(&'static str, &'static str)>)> {
                 ("--option value", "长选项；也支持 --option=value"),
                 ("-o value", "短选项，具体以模板 parser_flags 为准"),
                 ("--flag / --flag=false", "布尔选项"),
+                (
+                    "省略前缀",
+                    "直接写选项名或别名：对称 上、对称 direction top、上=false",
+                ),
+                ("-- 文字", "之后的词全部按文字处理"),
                 ("快捷指令", "模板预置的正则/别名，可继续带文字和选项"),
             ],
         ),

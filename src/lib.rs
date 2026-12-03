@@ -42,7 +42,7 @@ const HELP: &str = "表情包制作（meme-generator API）
 用法：<前缀><关键词/快捷指令> [选项] [文字1|文字2]
 前缀由插件设置 command_prefix 决定，默认为空；设置“表情”后可直接发送 表情爱丽丝说 你好。
 关键词和文字之间不强制空格，例如 测试你好 也可以命中 测试。
-选项示例：--expression happy、-e happy、--circle、--circle=false
+选项示例：--expression happy、-e happy；也可省略前缀：对称 上、对称 direction top；-- 之后全按文字
 快捷指令可直接使用，例如：爱丽丝说 你好、一直一直、低情商 我饿了 高情商 我也饿了
 图片表情：把图片和指令放在同一条消息里发送；支持 @用户、自己、回复图片。
 图片不足时自动用发送者头像补位；文字不足时使用模板默认文字。
@@ -116,7 +116,7 @@ const RESERVED_COMMANDS: &[&str] = &[
 ];
 
 const PLUGIN_ID: &str = "nuono-plugin-memes-api";
-const PLUGIN_VERSION: &str = "1.4.2";
+const PLUGIN_VERSION: &str = "1.5.0";
 
 struct MemesState {
     context: PluginContext,
@@ -453,7 +453,7 @@ async fn template_detail(
         lines.push(format!("默认文字：{}", info.params.default_texts.join("|")));
     }
     if !info.params.options.is_empty() {
-        lines.push("选项：".to_string());
+        lines.push("选项（前缀可省略）：".to_string());
         lines.extend(info.params.options.iter().map(describe_option));
     }
     if !info.shortcuts.is_empty() {
@@ -2755,6 +2755,34 @@ mod tests {
             &plugin,
             "测试 --mood happy 上句|下句",
             "测试 --mood happy 上句|下句",
+        )
+        .await;
+
+        let requests = mock.requests();
+        let generate = requests
+            .iter()
+            .find(|request| request.path == "/memes/test")
+            .expect("generate request");
+        assert_eq!(
+            generate.body.as_ref().unwrap()["options"],
+            json!({"mood": "happy"})
+        );
+        assert_eq!(
+            generate.body.as_ref().unwrap()["texts"],
+            json!(["上句", "下句"])
+        );
+    }
+
+    #[tokio::test]
+    async fn parses_bare_template_option_into_generate_payload() {
+        let mock = start_mock().await;
+        let (_host, plugin, mounted) = loaded_plugin(&mock.base_url).await;
+        let test = TestBot::new().in_group(123);
+        call_make(
+            &test,
+            &plugin,
+            "测试 mood happy 上句|下句",
+            "测试 mood happy 上句|下句",
         )
         .await;
 
