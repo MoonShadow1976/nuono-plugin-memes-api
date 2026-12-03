@@ -116,7 +116,7 @@ const RESERVED_COMMANDS: &[&str] = &[
 ];
 
 const PLUGIN_ID: &str = "nuono-plugin-memes-api";
-const PLUGIN_VERSION: &str = "1.4.1";
+const PLUGIN_VERSION: &str = "1.4.2";
 
 struct MemesState {
     context: PluginContext,
@@ -174,22 +174,13 @@ impl Memes {
     }
 }
 
-fn add_reply_context(event: &Event<'_>, mut response: PluginResponse) -> PluginResponse {
+/// 让宿主按统一事件上下文补齐当前消息的引用回复字段。
+///
+/// 平台差异（OneBot 的 reply 段、QQ 官方的被动回复 msg_id/event_id 等）由宿主
+/// 根据 `reply_current` 和领域事件统一处理，插件不再手写平台私有字段。
+fn reply_current(mut response: PluginResponse) -> PluginResponse {
     if let PluginResponse::Reply(action) = &mut response {
-        let raw = event.raw();
-        if let Some(message_id) = raw
-            .get("msg_id")
-            .or_else(|| raw.get("message_id"))
-            .and_then(Value::as_str)
-        {
-            action["params"]["message_id"] = Value::String(message_id.to_string());
-        }
-        if let Some(event_id) = raw.get("event_id").and_then(Value::as_str) {
-            action["params"]["event_id"] = Value::String(event_id.to_string());
-        }
-        if let Some(target_type) = raw.get("qq_target_type").and_then(Value::as_str) {
-            action["params"]["qq_target_type"] = Value::String(target_type.to_string());
-        }
+        action["reply_current"] = Value::Bool(true);
     }
     response
 }
@@ -213,8 +204,7 @@ async fn handle_make(
         Err(error) => {
             tracing::warn!(error = %error, "读取表情列表失败");
             if report_errors {
-                return Ok(add_reply_context(
-                    event,
+                return Ok(reply_current(
                     event.reply_text(error.user_message(&config.api_url)),
                 ));
             }
@@ -227,14 +217,13 @@ async fn handle_make(
         Ok(Some(resolved)) => resolved,
         Ok(None) => return Ok(PluginResponse::Continue),
         Err(message) => {
-            return Ok(add_reply_context(event, event.reply_text(message)));
+            return Ok(reply_current(event.reply_text(message)));
         }
     };
     if let Some(word) = blocked_word(config, args) {
-        return Ok(add_reply_context(
-            event,
-            event.reply_text(format!("输入包含违禁词「{word}」，已拒绝绘制。")),
-        ));
+        return Ok(reply_current(event.reply_text(format!(
+            "输入包含违禁词「{word}」，已拒绝绘制。"
+        ))));
     }
     let info = resolved.info.clone();
     let mut texts = resolved.texts;
@@ -250,7 +239,7 @@ async fn handle_make(
     {
         Ok(sources) => sources,
         Err(message) => {
-            return Ok(add_reply_context(event, event.reply_text(message)));
+            return Ok(reply_current(event.reply_text(message)));
         }
     };
     match prepare_meme(
@@ -269,14 +258,13 @@ async fn handle_make(
     )
     .await?
     {
-        MemeOutcome::Image(bytes) => Ok(add_reply_context(
-            event,
+        MemeOutcome::Image(bytes) => Ok(reply_current(
             event.reply(MessageSegment::image(format!(
                 "base64://{}",
                 STANDARD.encode(bytes)
             ))),
         )),
-        MemeOutcome::Text(message) => Ok(add_reply_context(event, event.reply_text(message))),
+        MemeOutcome::Text(message) => Ok(reply_current(event.reply_text(message))),
     }
 }
 
@@ -2223,8 +2211,7 @@ async fn event_impl(state: &MemesState, event: &Event<'_>) -> Result<PluginRespo
         if explicit_prefix {
             let prefix = &config.command_prefix;
             return match render::render_help_png(prefix) {
-                Ok(png) => Ok(add_reply_context(
-                    event,
+                Ok(png) => Ok(reply_current(
                     event.reply(MessageSegment::image(format!(
                         "base64://{}",
                         STANDARD.encode(png)
@@ -2232,7 +2219,7 @@ async fn event_impl(state: &MemesState, event: &Event<'_>) -> Result<PluginRespo
                 )),
                 Err(error) => {
                     tracing::warn!(error = %error, "渲染帮助图失败，回退文本");
-                    Ok(add_reply_context(event, event.reply_text(HELP)))
+                    Ok(reply_current(event.reply_text(HELP)))
                 }
             };
         }
@@ -2247,10 +2234,9 @@ async fn event_impl(state: &MemesState, event: &Event<'_>) -> Result<PluginRespo
         }
         if let Err(error) = generator::ensure(&state.generator, &context, &config).await {
             tracing::warn!(error = %error, "自动准备 meme-generator 失败");
-            return Ok(add_reply_context(
-                event,
-                event.reply_text(format!("自动准备 meme-generator 失败：{error:#}")),
-            ));
+            return Ok(reply_current(event.reply_text(format!(
+                "自动准备 meme-generator 失败：{error:#}"
+            ))));
         }
     }
     let response = handle_make(
@@ -2264,12 +2250,9 @@ async fn event_impl(state: &MemesState, event: &Event<'_>) -> Result<PluginRespo
     )
     .await?;
     if explicit_prefix && matches!(response, PluginResponse::Continue) {
-        return Ok(add_reply_context(
-            event,
-            event.reply_text(format!(
-                "没找到表情「{rest}」。发送「表情列表」查看全部表情，或「表情搜索 <词>」查找。"
-            )),
-        ));
+        return Ok(reply_current(event.reply_text(format!(
+            "没找到表情「{rest}」。发送「表情列表」查看全部表情，或「表情搜索 <词>」查找。"
+        ))));
     }
     Ok(response)
 }
@@ -2423,7 +2406,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn direct_make_keeps_qq_openid_in_image_action() {
+    async fn direct_make_uses_unified_reply_context_for_qq() {
         let mock = start_mock().await;
         let (_host, plugin, mounted) = loaded_plugin(&mock.base_url).await;
         let test = TestBot::new().in_private(789);
@@ -2458,8 +2441,11 @@ mod tests {
             "789BBEAE7C5853743BEDC07EEFF3B37E"
         );
         assert_eq!(action["params"]["message"][0]["type"], "image");
-        assert_eq!(action["params"]["message_id"], "qq-msg-1");
-        assert_eq!(action["params"]["event_id"], "qq-event-1");
+        // 引用当前消息交给宿主统一补齐，插件不再写 QQ 官方私有字段。
+        assert_eq!(action["reply_current"], true);
+        assert!(action["params"].get("message_id").is_none());
+        assert!(action["params"].get("event_id").is_none());
+        assert!(action["params"].get("qq_target_type").is_none());
     }
 
     #[test]
