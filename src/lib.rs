@@ -47,7 +47,7 @@ const HELP: &str = "表情包制作（meme-generator API）
 图片表情：把图片和指令放在同一条消息里发送；支持 @用户、自己、回复图片。
 图片不足时自动用发送者头像补位；文字不足时使用模板默认文字。
 后端：api_type 支持 auto / py / rs；Python 与 Rust 版 meme-generator 均可，图片操作仅 Rust 版支持。
-发送「表情列表」绘制全部表情总览；「表情帮助」绘制本帮助图；「表情搜索 <词>」查找；「表情详情 <关键词>」查看选项和快捷指令。
+发送「表情列表」绘制全部表情总览；「表情帮助」绘制本帮助图；「表情搜索 <词>」查找；「表情详情 <关键词>」查看选项和快捷指令；「表情更新」刷新服务端列表。
 「标签列表」绘制标签总览；「禁用标签 <标签>」「启用标签 <标签>」按标签禁用；「禁用表情 <名称>」「启用表情 <名称>」单独禁用。
 发送「图片操作」查看翻转、缩放、裁剪、拼接和 GIF 编辑。";
 
@@ -116,7 +116,7 @@ const RESERVED_COMMANDS: &[&str] = &[
 ];
 
 const PLUGIN_ID: &str = "nuono-plugin-memes-api";
-const PLUGIN_VERSION: &str = "1.4.0";
+const PLUGIN_VERSION: &str = "1.4.1";
 
 struct MemesState {
     context: PluginContext,
@@ -1782,7 +1782,7 @@ async fn ready(bot: &Bot, state: &MemesState) -> Result<Option<(PluginContext, C
     let (context, config) = context_and_config(state)?;
     if generator::will_auto_install(&context, &config).await {
         bot.send(
-            "本机 meme-generator 未运行，正在自动安装/启动。首次需要下载约 414 MB 表情资源，可能耗时数分钟。",
+            "本机 meme-generator 未运行，正在自动安装/启动，可能耗时数分钟。",
         )
         .await?;
     }
@@ -2288,6 +2288,11 @@ impl Plugin for Memes {
     }
 
     async fn mount(&self, ctx: PluginContext) -> NuonoResult<MountedPlugin> {
+        // 详情图默认素材随插件编译，但运行期只读 data/<插件>/assets。
+        // 首次挂载时落盘一次；已有同名文件则保留用户替换的版本。
+        if let Err(error) = ctx.assets().install("Lucielle.png", LUCIELLE_PNG).await {
+            tracing::warn!(error = %error, "安装内置 Lucielle.png 失败，详情图将使用编译内置素材");
+        }
         let state = self
             .state
             .get_or_init(|| Arc::new(MemesState::new(ctx.clone())))
@@ -2562,6 +2567,18 @@ mod tests {
     #[test]
     fn lucielle_asset_is_valid() {
         assert!(image::load_from_memory(LUCIELLE_PNG).is_ok());
+    }
+
+    #[tokio::test]
+    async fn lucielle_asset_is_installed_on_mount() {
+        let (_host, _plugin, mounted) = loaded_plugin("http://127.0.0.1:2233").await;
+        let bytes = mounted
+            .context()
+            .assets()
+            .read("Lucielle.png")
+            .await
+            .expect("挂载后应能读取详情图素材");
+        assert_eq!(&*bytes, &LUCIELLE_PNG[..]);
     }
 
     #[test]
@@ -3280,6 +3297,8 @@ mod input_tests {
             vec![
                 MessageSegment::Reply {
                     message_id: "2".to_string(),
+                    text: Some("被引用的图片".to_string()),
+                    sender_id: None,
                 },
                 MessageSegment::text("表情 要图"),
             ],
@@ -3291,7 +3310,7 @@ mod input_tests {
         assert!(
             test.actions()
                 .iter()
-                .any(|action| action["action"] == "get_msg")
+                .any(|action| action["action"] == "get_message")
         );
     }
 }

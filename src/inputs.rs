@@ -6,7 +6,7 @@ use nuono_plugin::Value;
 use nuono_plugin::domain::{DomainEventKind, IdentityKind, IdentityRef, MessageSegment};
 use nuono_plugin::media::MAX_IMAGE_BYTES;
 use nuono_plugin::tracing;
-use nuono_plugin::{Bot, Event, PluginContext, UserAvatar, UserAvatarRequest};
+use nuono_plugin::{Bot, Event, MessageLookup, PluginContext, UserAvatar, UserAvatarRequest};
 
 use crate::api::ImageInput;
 
@@ -127,7 +127,7 @@ pub(crate) fn reply_message_id(event: &Event<'_>) -> Option<String> {
         && let DomainEventKind::Message(message) = &domain.kind
     {
         for segment in &message.segments {
-            if let MessageSegment::Reply { message_id } = segment {
+            if let MessageSegment::Reply { message_id, .. } = segment {
                 return Some(message_id.as_str().to_string());
             }
         }
@@ -151,7 +151,8 @@ pub(crate) fn reply_message_id(event: &Event<'_>) -> Option<String> {
 
 /// 读取被回复消息里的图片。
 ///
-/// OneBot 的 get_msg 是当前 SDK 能跨接入点读取历史消息的内容入口；其他平台暂不假装支持。
+/// 统一走宿主 SDK 的跨平台消息反查；平台明确不支持反查时静默返回空，
+/// 由当前消息图片或头像补位，不把“不支持”当成失败。
 pub(crate) async fn reply_image_sources(
     bot: &Bot,
     event: &Event<'_>,
@@ -162,17 +163,31 @@ pub(crate) async fn reply_image_sources(
     let Some(route) = event.route() else {
         return Err("事件缺少机器人路由，无法读取回复图片".to_string());
     };
-    if !route.platform.to_ascii_lowercase().contains("onebot") {
-        return Ok(Vec::new());
-    }
-    let message_id = message_id
-        .parse::<i64>()
-        .map_err(|_| "回复消息 ID 不是 OneBot 数字 ID".to_string())?;
-    let response = bot
-        .get_msg(message_id)
+    let lookup = bot
+        .get_message(&route, &message_id)
         .await
         .map_err(|error| format!("读取回复消息失败：{error}"))?;
-    Ok(image_sources_from_value(&response))
+    let MessageLookup::Available(message) = lookup else {
+        return Ok(Vec::new());
+    };
+    let mut sources = image_sources_from_segments(&message.segments);
+    if sources.is_empty() {
+        sources = image_sources_from_value(&message.raw);
+    }
+    Ok(sources)
+}
+
+fn image_sources_from_segments(segments: &[MessageSegment]) -> Vec<String> {
+    let mut sources = Vec::new();
+    for segment in segments {
+        if let MessageSegment::Image { source, .. } = segment {
+            let value = source.as_str().trim();
+            if !value.is_empty() {
+                sources.push(value.to_string());
+            }
+        }
+    }
+    sources
 }
 
 /// 当前消息里 @ 到的用户身份。使用发送者相同的平台、scheme 和 namespace。
