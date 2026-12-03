@@ -116,7 +116,7 @@ const RESERVED_COMMANDS: &[&str] = &[
 ];
 
 const PLUGIN_ID: &str = "nuono-plugin-memes-api";
-const PLUGIN_VERSION: &str = "1.5.0";
+const PLUGIN_VERSION: &str = "1.5.1";
 
 struct MemesState {
     context: PluginContext,
@@ -229,19 +229,11 @@ async fn handle_make(
     let mut texts = resolved.texts;
     let avatars = avatars_for_texts(event, &mut texts);
     fill_texts_from_mentions(event, &info, &mut texts);
-    let sources = match inputs::ordered_image_sources(
-        bot,
+    let sources = inputs::ordered_image_sources(
         event,
         config.allow_reply_images,
         config.allow_message_images,
-    )
-    .await
-    {
-        Ok(sources) => sources,
-        Err(message) => {
-            return Ok(reply_current(event.reply_text(message)));
-        }
-    };
+    );
     match prepare_meme(
         bot,
         event,
@@ -994,20 +986,11 @@ async fn random_meme(
             .await?;
         return Ok(());
     }
-    let sources = match inputs::ordered_image_sources(
-        bot,
+    let sources = inputs::ordered_image_sources(
         event,
         config.allow_reply_images,
         config.allow_message_images,
-    )
-    .await
-    {
-        Ok(sources) => sources,
-        Err(message) => {
-            bot.send(message).await?;
-            return Ok(());
-        }
-    };
+    );
 
     let mut candidates = Vec::new();
     for info in infos.iter() {
@@ -1516,13 +1499,7 @@ async fn operation_images(
     event: &Event<'_>,
     context: &PluginContext,
 ) -> Result<Option<Vec<Vec<u8>>>> {
-    let sources = match inputs::ordered_image_sources(bot, event, true, true).await {
-        Ok(sources) => sources,
-        Err(message) => {
-            bot.send(message).await?;
-            return Ok(None);
-        }
-    };
+    let sources = inputs::ordered_image_sources(event, true, true);
     match inputs::read_images(bot, event, context, &sources).await {
         Ok(images) => Ok(Some(images.into_iter().map(|image| image.data).collect())),
         Err(message) => {
@@ -2449,78 +2426,98 @@ mod tests {
     }
 
     #[test]
-    fn extracts_qq_quoted_images() {
+    fn extracts_reply_images_from_unified_snapshot() {
         let raw = json!({
-            "raw": {
-                "msg_elements": [
-                    {
-                        "attachments": [
-                            {"content_type": "image/png", "url": "https://example.invalid/quoted.png"}
-                        ]
+            "platform": "onebot",
+            "message": [
+                {
+                    "type": "reply",
+                    "data": {
+                        "id": "2",
+                        "text": "引用正文",
+                        "images": ["https://example.invalid/quoted.png"]
                     }
-                ]
-            }
+                },
+                {"type": "text", "data": {"text": "表情 要图"}}
+            ]
         });
         let event = Event::new(&raw);
         assert_eq!(
-            inputs::quoted_image_sources(&event),
+            inputs::reply_image_sources(&event),
             vec!["https://example.invalid/quoted.png".to_string()]
         );
     }
 
-    #[tokio::test]
-    async fn image_source_switches_are_respected() {
+    #[test]
+    fn qq_official_reply_images_come_from_unified_snapshot() {
         let raw = json!({
+            "platform": "qq_official",
+            "message_type": "private",
             "message": [
-                {"type": "image", "data": {"url": "https://example.invalid/current.png"}}
-            ],
-            "raw": {
-                "msg_elements": [
-                    {
-                        "attachments": [
-                            {"content_type": "image/png", "url": "https://example.invalid/quoted.png"}
-                        ]
+                {
+                    "type": "reply",
+                    "data": {
+                        "id": "REFIDX_quoted==",
+                        "text": "被引用的声骸截图",
+                        "sender_id": "member-quoted",
+                        "images": ["https://multimedia.nt.qq.com.cn/quoted.png"]
                     }
-                ]
-            }
+                },
+                {"type": "text", "data": {"text": "表情 要图"}}
+            ],
+            // 原生包故意不带 msg_elements，证明只读统一消息体。
+            "raw": {"message_type": 103, "msg_elements": []}
         });
         let event = Event::new(&raw);
-        let test = TestBot::new();
-        let none = inputs::ordered_image_sources(test.bot(), &event, false, false)
-            .await
-            .unwrap();
-        assert!(none.is_empty());
-        let current = inputs::ordered_image_sources(test.bot(), &event, false, true)
-            .await
-            .unwrap();
-        assert_eq!(current, vec!["https://example.invalid/current.png"]);
-        let reply = inputs::ordered_image_sources(test.bot(), &event, true, false)
-            .await
-            .unwrap();
-        assert_eq!(reply, vec!["https://example.invalid/quoted.png"]);
+        assert_eq!(
+            inputs::reply_image_sources(&event),
+            vec!["https://multimedia.nt.qq.com.cn/quoted.png".to_string()]
+        );
     }
 
-    #[tokio::test]
-    async fn quoted_image_outranks_current_message_image() {
+    #[test]
+    fn image_source_switches_are_respected() {
         let raw = json!({
             "message": [
-                {"type": "image", "data": {"url": "https://example.invalid/current.png"}}
-            ],
-            "raw": {
-                "msg_elements": [
-                    {
-                        "attachments": [
-                            {"content_type": "image/png", "url": "https://example.invalid/quoted.png"}
-                        ]
+                {
+                    "type": "reply",
+                    "data": {
+                        "id": "2",
+                        "text": "引用正文",
+                        "images": ["https://example.invalid/quoted.png"]
                     }
-                ]
-            }
+                },
+                {"type": "image", "data": {"url": "https://example.invalid/current.png"}}
+            ]
         });
         let event = Event::new(&raw);
-        let test = TestBot::new();
-        let sources = inputs::ordered_image_sources(test.bot(), &event, true, true)
-            .await
-            .unwrap();
+        assert!(inputs::ordered_image_sources(&event, false, false).is_empty());
+        assert_eq!(
+            inputs::ordered_image_sources(&event, false, true),
+            vec!["https://example.invalid/current.png"]
+        );
+        assert_eq!(
+            inputs::ordered_image_sources(&event, true, false),
+            vec!["https://example.invalid/quoted.png"]
+        );
+    }
+
+    #[test]
+    fn reply_image_outranks_current_message_image() {
+        let raw = json!({
+            "message": [
+                {
+                    "type": "reply",
+                    "data": {
+                        "id": "2",
+                        "images": ["https://example.invalid/quoted.png"]
+                    }
+                },
+                {"type": "image", "data": {"url": "https://example.invalid/current.png"}}
+            ]
+        });
+        let event = Event::new(&raw);
+        let sources = inputs::ordered_image_sources(&event, true, true);
         assert_eq!(
             sources,
             vec![
@@ -3104,8 +3101,8 @@ mod input_tests {
     use crate::test_support::{sample_png, start_mock};
     use base64::engine::general_purpose::STANDARD;
     use nuono_plugin::domain::{
-        BotIdentity, ConversationRef, DomainEvent, DomainEventKind, DomainMessage, IdentityKind,
-        IdentityRef, IdentityScheme, MessageSegment, Platform,
+        BotIdentity, ConversationRef, DomainEvent, DomainEventKind, DomainMessage, FileSource,
+        IdentityKind, IdentityRef, IdentityScheme, MessageSegment, Platform,
     };
     use nuono_plugin::serde_json::json;
     use nuono_plugin_test::{TestBot, TestHost, group_event};
@@ -3300,19 +3297,17 @@ mod input_tests {
     async fn reply_message_image_is_used() {
         let mock = start_mock().await;
         let (_host, plugin, mounted) = loaded_plugin(&mock.base_url).await;
-        let mut test = connected_test();
-        test.push_reply(json!({
-            "message": [{
-                "type": "image",
-                "data": {"file": format!("base64://{}", STANDARD.encode(sample_png()))}
-            }]
-        }));
+        let test = connected_test();
         let (raw, domain) = onebot_domain(
             vec![
                 MessageSegment::Reply {
                     message_id: "2".to_string(),
                     text: Some("被引用的图片".to_string()),
                     sender_id: None,
+                    images: vec![FileSource::from_wire(format!(
+                        "base64://{}",
+                        STANDARD.encode(sample_png())
+                    ))],
                 },
                 MessageSegment::text("表情 要图"),
             ],
@@ -3321,8 +3316,11 @@ mod input_tests {
 
         let images = run_meme(&test, &plugin, &raw, &domain).await;
         assert_eq!(images.len(), 1);
+        assert!(images[0].contains("base64://iVBORw0KGgo"), "{}", images[0]);
+        // 只读统一消息体的引用快照，不再反查历史消息。
         assert!(
-            test.actions()
+            !test
+                .actions()
                 .iter()
                 .any(|action| action["action"] == "get_message")
         );

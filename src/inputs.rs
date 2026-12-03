@@ -6,7 +6,7 @@ use nuono_plugin::Value;
 use nuono_plugin::domain::{DomainEventKind, IdentityKind, IdentityRef, MessageSegment};
 use nuono_plugin::media::MAX_IMAGE_BYTES;
 use nuono_plugin::tracing;
-use nuono_plugin::{Bot, Event, MessageLookup, PluginContext, UserAvatar, UserAvatarRequest};
+use nuono_plugin::{Bot, Event, PluginContext, UserAvatar, UserAvatarRequest};
 
 use crate::api::ImageInput;
 
@@ -52,141 +52,75 @@ pub(crate) fn current_image_sources(event: &Event<'_>) -> Vec<String> {
     sources
 }
 
-/// QQ 官方引用消息（message_type=103）里的被引用图片。
+/// 引用消息里的图片：只读取统一消息体的 `reply` 快照。
 ///
-/// 群聊/单聊事件在 `msg_elements[*].attachments` 中携带被引用附件，
-/// 这里递归读取所有图片 URL；没有附件时返回空，由调用方回退到头像。
-pub(crate) fn quoted_image_sources(event: &Event<'_>) -> Vec<String> {
+/// 优先使用领域事件 `MessageSegment::Reply.images`，缺失时回退到运行时消息体
+/// `reply.data.images`；不再读取平台原生包，也不额外反查历史消息。
+pub(crate) fn reply_image_sources(event: &Event<'_>) -> Vec<String> {
     let mut sources = Vec::new();
-    let raw = event.raw();
-    let source = raw.get("raw").unwrap_or(raw);
-    if let Some(elements) = source.get("msg_elements") {
-        collect_quoted_images(elements, &mut sources, 0);
-    }
-    sources.sort();
-    sources.dedup();
-    sources
-}
-
-fn collect_quoted_images(value: &Value, sources: &mut Vec<String>, depth: usize) {
-    if depth > 4 {
-        return;
-    }
-    let elements = match value {
-        Value::Array(elements) => elements.as_slice(),
-        Value::Object(_) => std::slice::from_ref(value),
-        _ => return,
-    };
-    for element in elements {
-        if let Some(attachments) = element.get("attachments").and_then(Value::as_array) {
-            for attachment in attachments {
-                let content_type = attachment
-                    .get("content_type")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                if !content_type.starts_with("image/") {
-                    continue;
-                }
-                if let Some(url) = attachment.get("url").and_then(Value::as_str) {
-                    let url = url.trim();
-                    if !url.is_empty() {
-                        sources.push(url.to_string());
+    if let Some(domain) = event.domain_event()
+        && let DomainEventKind::Message(message) = &domain.kind
+    {
+        for segment in &message.segments {
+            if let MessageSegment::Reply { images, .. } = segment {
+                for source in images {
+                    let value = source.as_str().trim();
+                    if !value.is_empty() {
+                        sources.push(value.to_string());
                     }
                 }
             }
         }
-        if let Some(nested) = element.get("msg_elements") {
-            collect_quoted_images(nested, sources, depth + 1);
+    }
+    if sources.is_empty()
+        && let Some(segments) = event.message().and_then(Value::as_array)
+    {
+        for segment in segments {
+            if segment.get("type").and_then(Value::as_str) != Some("reply") {
+                continue;
+            }
+            let Some(images) = segment
+                .get("data")
+                .and_then(|data| data.get("images"))
+                .and_then(Value::as_array)
+            else {
+                continue;
+            };
+            for image in images {
+                let value = image.as_str().map(str::to_string).or_else(|| {
+                    image
+                        .get("url")
+                        .or_else(|| image.get("file"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                });
+                if let Some(value) = value {
+                    let value = value.trim();
+                    if !value.is_empty() {
+                        sources.push(value.to_string());
+                    }
+                }
+            }
         }
     }
+    sources
 }
 
 /// 按「引用/回复图片 > 当前消息图片」组装，最后才由调用方追加头像。
-pub(crate) async fn ordered_image_sources(
-    bot: &Bot,
+pub(crate) fn ordered_image_sources(
     event: &Event<'_>,
     allow_reply: bool,
     allow_message: bool,
-) -> std::result::Result<Vec<String>, String> {
+) -> Vec<String> {
     let mut sources = Vec::new();
     if allow_reply {
-        sources.extend(quoted_image_sources(event));
-        sources.extend(reply_image_sources(bot, event).await?);
+        sources.extend(reply_image_sources(event));
     }
     if allow_message {
         sources.extend(current_image_sources(event));
     }
     let mut seen = std::collections::HashSet::new();
     sources.retain(|source| seen.insert(source.clone()));
-    Ok(sources)
-}
-
-/// 当前消息引用的被回复消息 ID。
-pub(crate) fn reply_message_id(event: &Event<'_>) -> Option<String> {
-    if let Some(domain) = event.domain_event()
-        && let DomainEventKind::Message(message) = &domain.kind
-    {
-        for segment in &message.segments {
-            if let MessageSegment::Reply { message_id, .. } = segment {
-                return Some(message_id.as_str().to_string());
-            }
-        }
-    }
-    if let Some(segments) = event.message().and_then(Value::as_array) {
-        for segment in segments {
-            if segment.get("type").and_then(Value::as_str) != Some("reply") {
-                continue;
-            }
-            if let Some(id) = segment
-                .get("data")
-                .and_then(|data| data.get("id"))
-                .and_then(Value::as_str)
-            {
-                return Some(id.to_string());
-            }
-        }
-    }
-    None
-}
-
-/// 读取被回复消息里的图片。
-///
-/// 统一走宿主 SDK 的跨平台消息反查；平台明确不支持反查时静默返回空，
-/// 由当前消息图片或头像补位，不把“不支持”当成失败。
-pub(crate) async fn reply_image_sources(
-    bot: &Bot,
-    event: &Event<'_>,
-) -> std::result::Result<Vec<String>, String> {
-    let Some(message_id) = reply_message_id(event) else {
-        return Ok(Vec::new());
-    };
-    let Some(route) = event.route() else {
-        return Err("事件缺少机器人路由，无法读取回复图片".to_string());
-    };
-    let lookup = bot
-        .get_message(&route, &message_id)
-        .await
-        .map_err(|error| format!("读取回复消息失败：{error}"))?;
-    let MessageLookup::Available(message) = lookup else {
-        return Ok(Vec::new());
-    };
-    let mut sources = image_sources_from_segments(&message.segments);
-    if sources.is_empty() {
-        sources = image_sources_from_value(&message.raw);
-    }
-    Ok(sources)
-}
-
-fn image_sources_from_segments(segments: &[MessageSegment]) -> Vec<String> {
-    let mut sources = Vec::new();
-    for segment in segments {
-        if let MessageSegment::Image { source, .. } = segment {
-            let value = source.as_str().trim();
-            if !value.is_empty() {
-                sources.push(value.to_string());
-            }
-        }
-    }
     sources
 }
 
@@ -371,60 +305,3 @@ fn identity_like(actor: &IdentityRef, value: &str) -> Option<IdentityRef> {
     .ok()
 }
 
-fn image_sources_from_value(value: &Value) -> Vec<String> {
-    let message = value
-        .get("message")
-        .or_else(|| value.get("data").and_then(|data| data.get("message")));
-    if let Some(segments) = message.and_then(Value::as_array) {
-        let mut sources = Vec::new();
-        for segment in segments {
-            if segment.get("type").and_then(Value::as_str) != Some("image") {
-                continue;
-            }
-            let data = segment.get("data");
-            let source = data
-                .and_then(|data| data.get("file"))
-                .and_then(Value::as_str)
-                .or_else(|| {
-                    data.and_then(|data| data.get("url"))
-                        .and_then(Value::as_str)
-                });
-            if let Some(source) = source {
-                let source = source.trim();
-                if !source.is_empty() {
-                    sources.push(source.to_string());
-                }
-            }
-        }
-        if !sources.is_empty() {
-            return sources;
-        }
-    }
-
-    let raw = value
-        .get("raw_message")
-        .and_then(Value::as_str)
-        .or_else(|| {
-            value
-                .get("data")
-                .and_then(|data| data.get("raw_message"))
-                .and_then(Value::as_str)
-        })
-        .unwrap_or("");
-    cq_image_sources(raw)
-}
-
-fn cq_image_sources(raw: &str) -> Vec<String> {
-    let mut sources = Vec::new();
-    for chunk in raw.split("[CQ:image,").skip(1) {
-        let body = chunk.split(']').next().unwrap_or("");
-        let Some(value) = body.split("file=").nth(1) else {
-            continue;
-        };
-        let value = value.split(',').next().unwrap_or("").replace("&#44;", ",");
-        if !value.is_empty() {
-            sources.push(value);
-        }
-    }
-    sources
-}
