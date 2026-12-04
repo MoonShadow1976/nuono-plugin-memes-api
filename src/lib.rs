@@ -22,7 +22,10 @@ use nuono_plugin::domain::IdentityRef;
 use nuono_plugin::prelude::*;
 use nuono_plugin::serde_json::json;
 use nuono_plugin::tracing;
-use nuono_plugin::{CommandResult, PluginStatusMetric, PluginStatusRequest};
+use nuono_plugin::{
+    CommandResult, ImageSource, PluginStatusMetric, PluginStatusRequest, RuntimeMessageTarget,
+    SendableMessage,
+};
 
 use api::{ApiError, Backend, ImageInput, MemeApi, MemeInfo, build_http};
 use config::Config;
@@ -118,7 +121,7 @@ const RESERVED_COMMANDS: &[&str] = &[
 ];
 
 const PLUGIN_ID: &str = "nuono-plugin-memes-api";
-const PLUGIN_VERSION: &str = "1.6.1";
+const PLUGIN_VERSION: &str = "1.6.2";
 
 struct MemesState {
     context: PluginContext,
@@ -250,6 +253,48 @@ impl Memes {
     }
 }
 
+tokio::task_local! {
+    static SEND_CONTEXT: SendContext;
+}
+
+#[derive(Clone)]
+struct SendContext {
+    platform: String,
+    target: Option<RuntimeMessageTarget>,
+}
+
+fn send_context(event: &Event<'_>) -> SendContext {
+    SendContext {
+        platform: event.platform().to_string(),
+        target: event.message_target().ok(),
+    }
+}
+
+/// 命令回复：OneBot 等平台主动发送，不引用触发消息；QQ 官方保留被动回复。
+async fn send_now(bot: &Bot, message: impl Into<SendableMessage>) -> Result<()> {
+    let message = message.into();
+    if let Ok(context) = SEND_CONTEXT.try_with(Clone::clone)
+        && context.platform != "qq_official"
+        && let Some(target) = context.target.as_ref()
+    {
+        bot.send_routed(target, message).await?;
+        return Ok(());
+    }
+    Ok(bot.send(message).await?)
+}
+
+/// 命令回复图片：规则同 [`send_now`]。
+async fn send_image_now(bot: &Bot, image: impl Into<ImageSource>) -> Result<()> {
+    if let Ok(context) = SEND_CONTEXT.try_with(Clone::clone)
+        && context.platform != "qq_official"
+        && let Some(target) = context.target.as_ref()
+    {
+        bot.send_image_routed(target, image).await?;
+        return Ok(());
+    }
+    Ok(bot.send_image(image).await?)
+}
+
 /// 给 QQ 官方回复补上被动回复上下文，其他平台保持直接发送。
 ///
 /// QQ 官方的 `reply_current` 表示“回复当前用户消息”（被动回复配额），不是可见的
@@ -377,10 +422,10 @@ async fn send_help_image(bot: &Bot, state: &MemesState) -> Result<()> {
     let context = state.context.clone();
     let config = context.typed_config::<Config>()?;
     match render::render_help_png(&config.command_prefix) {
-        Ok(png) => bot.send_image(png).await?,
+        Ok(png) => send_image_now(bot, png).await?,
         Err(error) => {
             tracing::warn!(error = %error, "渲染帮助图失败，回退文本");
-            bot.send(HELP).await?;
+            send_now(bot, HELP).await?;
         }
     }
     Ok(())
@@ -403,8 +448,11 @@ async fn list_templates(
         }
     };
     if infos.is_empty() {
-        bot.send("表情生成服务返回 0 个表情，请检查 meme-generator 的表情资源。")
-            .await?;
+        send_now(
+            bot,
+            "表情生成服务返回 0 个表情，请检查 meme-generator 的表情资源。",
+        )
+        .await?;
         return Ok(());
     }
     let settings = lock_read(&state.tags).clone();
@@ -435,14 +483,14 @@ async fn list_templates(
     let backend = lock_read(&state.backend).map(Backend::label).unwrap_or("?");
     match render::render_meme_list_png(&items, backend) {
         Ok(png) => {
-            bot.send_image(png).await?;
+            send_image_now(bot, png).await?;
         }
         Err(error) => {
             tracing::warn!(error = %error, "渲染表情总览失败");
-            bot.send(format!(
-                "表情总览渲染失败：{error:#}。共 {} 个表情。",
-                infos.len()
-            ))
+            send_now(
+                bot,
+                format!("表情总览渲染失败：{error:#}。共 {} 个表情。", infos.len()),
+            )
             .await?;
         }
     }
@@ -457,7 +505,7 @@ async fn template_detail(
 ) -> Result<()> {
     let query = data.args.trim();
     if query.is_empty() {
-        bot.send("用法：表情详情 <关键词>").await?;
+        send_now(bot, "用法：表情详情 <关键词>").await?;
         return Ok(());
     }
 
@@ -472,15 +520,15 @@ async fn template_detail(
         }
     };
     let Some(info) = args::find_meme(infos.as_slice(), query) else {
-        bot.send(format!(
-            "没找到表情「{query}」。发送「表情搜索 {query}」查找。"
-        ))
+        send_now(
+            bot,
+            format!("没找到表情「{query}」。发送「表情搜索 {query}」查找。"),
+        )
         .await?;
         return Ok(());
     };
     if let Some(reason) = type_block_reason(&config, info) {
-        bot.send(format!("表情 {} 当前已禁用：{reason}。", info.key))
-            .await?;
+        send_now(bot, format!("表情 {} 当前已禁用：{reason}。", info.key)).await?;
         return Ok(());
     }
     let (key_blocked, enabled_override, blocked) = {
@@ -492,15 +540,18 @@ async fn template_detail(
         )
     };
     if key_blocked && !enabled_override {
-        bot.send(format!(
-            "表情 {} 已被单独禁用。管理员可发送「启用表情 {}」恢复。",
-            info.key, info.key
-        ))
+        send_now(
+            bot,
+            format!(
+                "表情 {} 已被单独禁用。管理员可发送「启用表情 {}」恢复。",
+                info.key, info.key
+            ),
+        )
         .await?;
         return Ok(());
     }
     if !blocked.is_empty() && !enabled_override {
-        bot.send(format!(
+        send_now(bot, format!(
             "表情 {} 已被标签「{}」禁用。管理员可发送「启用标签 {}」恢复，或「启用表情 {}」单独放行。",
             info.key,
             blocked.join("、"),
@@ -619,10 +670,10 @@ async fn template_detail(
                 MessageSegment::image(format!("base64://{}", STANDARD.encode(png))),
                 MessageSegment::text(format!("\n{usage}")),
             ];
-            bot.send(message).await?;
+            send_now(bot, message).await?;
         }
         None => {
-            bot.send(format!("{detail_body}\n\n{usage}")).await?;
+            send_now(bot, format!("{detail_body}\n\n{usage}")).await?;
         }
     }
     Ok(())
@@ -666,8 +717,11 @@ async fn disable_tags(
     };
     let tags = parse_tags(&data.args);
     if tags.is_empty() {
-        bot.send("用法：禁用标签 <标签1,标签2>，发送「标签列表」查看可用标签。")
-            .await?;
+        send_now(
+            bot,
+            "用法：禁用标签 <标签1,标签2>，发送「标签列表」查看可用标签。",
+        )
+        .await?;
         return Ok(());
     }
     let infos = match load_infos(state, &context, &config).await {
@@ -688,10 +742,13 @@ async fn disable_tags(
         .cloned()
         .collect::<Vec<_>>();
     if !unknown.is_empty() {
-        bot.send(format!(
-            "未找到标签：{}。发送「标签列表」查看可用标签。",
-            unknown.join("、")
-        ))
+        send_now(
+            bot,
+            format!(
+                "未找到标签：{}。发送「标签列表」查看可用标签。",
+                unknown.join("、")
+            ),
+        )
         .await?;
         return Ok(());
     }
@@ -725,8 +782,7 @@ async fn disable_tags(
         before - settings.enabled_keys.len()
     };
     if changed.is_empty() && revoked == 0 {
-        bot.send(format!("标签 {} 已经处于禁用状态。", tags.join("、")))
-            .await?;
+        send_now(bot, format!("标签 {} 已经处于禁用状态。", tags.join("、"))).await?;
         return Ok(());
     }
     save_tag_settings(state, &context).await?;
@@ -749,7 +805,7 @@ async fn disable_tags(
     message.push_str(&format!(
         "，影响 {affected} 个表情。发送「标签列表」查看状态。"
     ));
-    bot.send(message).await?;
+    send_now(bot, message).await?;
     Ok(())
 }
 
@@ -764,8 +820,11 @@ async fn enable_tags(
     };
     let tags = parse_tags(&data.args);
     if tags.is_empty() {
-        bot.send("用法：启用标签 <标签1,标签2>，发送「标签列表」查看可用标签。")
-            .await?;
+        send_now(
+            bot,
+            "用法：启用标签 <标签1,标签2>，发送「标签列表」查看可用标签。",
+        )
+        .await?;
         return Ok(());
     }
     let mut changed = Vec::new();
@@ -779,13 +838,11 @@ async fn enable_tags(
         }
     }
     if changed.is_empty() {
-        bot.send(format!("标签 {} 没有被禁用。", tags.join("、")))
-            .await?;
+        send_now(bot, format!("标签 {} 没有被禁用。", tags.join("、"))).await?;
         return Ok(());
     }
     save_tag_settings(state, &context).await?;
-    bot.send(format!("已启用标签：{}。", changed.join("、")))
-        .await?;
+    send_now(bot, format!("已启用标签：{}。", changed.join("、"))).await?;
     Ok(())
 }
 
@@ -797,8 +854,11 @@ async fn disable_meme(
 ) -> Result<()> {
     let raw = data.args.trim();
     if raw.is_empty() {
-        bot.send("用法：禁用表情 <名称1,名称2>；多个名称用逗号或空格分隔。")
-            .await?;
+        send_now(
+            bot,
+            "用法：禁用表情 <名称1,名称2>；多个名称用逗号或空格分隔。",
+        )
+        .await?;
         return Ok(());
     }
     let Some((context, config)) = ready(bot, state).await? else {
@@ -813,15 +873,18 @@ async fn disable_meme(
     };
     let (targets, unknown) = find_memes(infos.as_slice(), raw);
     if !unknown.is_empty() {
-        bot.send(format!(
-            "未找到表情：{}。发送「表情列表」查看名称。",
-            unknown.join("、")
-        ))
+        send_now(
+            bot,
+            format!(
+                "未找到表情：{}。发送「表情列表」查看名称。",
+                unknown.join("、")
+            ),
+        )
         .await?;
         return Ok(());
     }
     if targets.is_empty() {
-        bot.send("没有可禁用的表情名称。").await?;
+        send_now(bot, "没有可禁用的表情名称。").await?;
         return Ok(());
     }
 
@@ -849,8 +912,7 @@ async fn disable_meme(
         settings.disabled_keys.dedup();
     }
     if changed.is_empty() && revoked.is_empty() {
-        bot.send(format!("表情 {} 已经是禁用状态。", already.join("、")))
-            .await?;
+        send_now(bot, format!("表情 {} 已经是禁用状态。", already.join("、"))).await?;
         return Ok(());
     }
     save_tag_settings(state, &context).await?;
@@ -864,7 +926,7 @@ async fn disable_meme(
         message.push_str(&format!("，同时取消了 {} 个单独启用覆盖", revoked.len()));
     }
     message.push('。');
-    bot.send(message).await?;
+    send_now(bot, message).await?;
     Ok(())
 }
 
@@ -876,8 +938,11 @@ async fn enable_meme(
 ) -> Result<()> {
     let raw = data.args.trim();
     if raw.is_empty() {
-        bot.send("用法：启用表情 <名称1,名称2>；多个名称用逗号或空格分隔。")
-            .await?;
+        send_now(
+            bot,
+            "用法：启用表情 <名称1,名称2>；多个名称用逗号或空格分隔。",
+        )
+        .await?;
         return Ok(());
     }
     let Some((context, config)) = ready(bot, state).await? else {
@@ -892,15 +957,18 @@ async fn enable_meme(
     };
     let (targets, unknown) = find_memes(infos.as_slice(), raw);
     if !unknown.is_empty() {
-        bot.send(format!(
-            "未找到表情：{}。发送「表情列表」查看名称。",
-            unknown.join("、")
-        ))
+        send_now(
+            bot,
+            format!(
+                "未找到表情：{}。发送「表情列表」查看名称。",
+                unknown.join("、")
+            ),
+        )
         .await?;
         return Ok(());
     }
     if targets.is_empty() {
-        bot.send("没有可启用的表情名称。").await?;
+        send_now(bot, "没有可启用的表情名称。").await?;
         return Ok(());
     }
 
@@ -932,14 +1000,17 @@ async fn enable_meme(
         settings.enabled_keys.dedup();
     }
     if changed.is_empty() {
-        bot.send(format!(
-            "表情 {} 没有被禁用。",
-            targets
-                .iter()
-                .map(|info| format!("{}（{}）", first_keyword(info), info.key))
-                .collect::<Vec<_>>()
-                .join("、")
-        ))
+        send_now(
+            bot,
+            format!(
+                "表情 {} 没有被禁用。",
+                targets
+                    .iter()
+                    .map(|info| format!("{}（{}）", first_keyword(info), info.key))
+                    .collect::<Vec<_>>()
+                    .join("、")
+            ),
+        )
         .await?;
         return Ok(());
     }
@@ -957,7 +1028,7 @@ async fn enable_meme(
         ));
     }
     message.push('。');
-    bot.send(message).await?;
+    send_now(bot, message).await?;
     Ok(())
 }
 
@@ -993,7 +1064,7 @@ async fn list_tags(
         }
     }
     if totals.is_empty() {
-        bot.send("当前后端表情没有标签。").await?;
+        send_now(bot, "当前后端表情没有标签。").await?;
         return Ok(());
     }
     let items = totals
@@ -1012,7 +1083,7 @@ async fn list_tags(
         })
         .collect::<Vec<_>>();
     match render::render_tag_list_png(&items) {
-        Ok(png) => bot.send_image(png).await?,
+        Ok(png) => send_image_now(bot, png).await?,
         Err(error) => {
             tracing::warn!(error = %error, "渲染标签总览失败");
             let mut lines = items
@@ -1027,7 +1098,7 @@ async fn list_tags(
                 })
                 .collect::<Vec<_>>();
             lines.sort();
-            bot.send(format!(
+            send_now(bot, format!(
                 "标签总览：\n{}\n\n禁用标签 / 启用标签 管理标签；禁用表情 / 启用表情 管理单个表情。",
                 lines.join("\n")
             ))
@@ -1117,7 +1188,7 @@ async fn search_memes(
 ) -> Result<()> {
     let query = data.args.trim();
     if query.is_empty() {
-        bot.send("用法：表情搜索 <关键词>").await?;
+        send_now(bot, "用法：表情搜索 <关键词>").await?;
         return Ok(());
     }
 
@@ -1183,8 +1254,7 @@ async fn search_memes(
         }
     }
     if found.is_empty() {
-        bot.send(format!("没有找到与「{query}」相关的表情。"))
-            .await?;
+        send_now(bot, format!("没有找到与「{query}」相关的表情。")).await?;
         return Ok(());
     }
 
@@ -1206,7 +1276,7 @@ async fn search_memes(
         "
 发送「表情 <关键词>」制作。",
     );
-    bot.send(text).await?;
+    send_now(bot, text).await?;
     Ok(())
 }
 
@@ -1230,8 +1300,7 @@ async fn random_meme(
 
     let raw = data.args.trim();
     if let Some(word) = blocked_word(&config, raw) {
-        bot.send(format!("输入包含违禁词「{word}」，已拒绝绘制。"))
-            .await?;
+        send_now(bot, format!("输入包含违禁词「{word}」，已拒绝绘制。")).await?;
         return Ok(());
     }
     let sources = match inputs::ordered_image_sources(
@@ -1244,7 +1313,7 @@ async fn random_meme(
     {
         Ok(sources) => sources,
         Err(message) => {
-            bot.send(message).await?;
+            send_now(bot, message).await?;
             return Ok(());
         }
     };
@@ -1272,11 +1341,14 @@ async fn random_meme(
         }
     }
     if candidates.is_empty() {
-        bot.send(format!(
-            "没有符合当前图片/文字数量的表情（图片 {} 张，文字 {} 段）。",
-            sources.len(),
-            split_texts(raw).len()
-        ))
+        send_now(
+            bot,
+            format!(
+                "没有符合当前图片/文字数量的表情（图片 {} 张，文字 {} 段）。",
+                sources.len(),
+                split_texts(raw).len()
+            ),
+        )
         .await?;
         return Ok(());
     }
@@ -1300,9 +1372,9 @@ async fn random_meme(
     {
         MemeOutcome::Image(bytes) => {
             record_usage(state);
-            bot.send_image(bytes).await?
+            send_image_now(bot, bytes).await?
         }
-        MemeOutcome::Text(message) => bot.send(message).await?,
+        MemeOutcome::Text(message) => send_now(bot, message).await?,
     }
     Ok(())
 }
@@ -1350,7 +1422,7 @@ async fn refresh_memes(
         Some(version) => format!("表情已更新：{count} 个，服务版本 {version}"),
         None => format!("表情已更新：{count} 个"),
     };
-    bot.send(text).await?;
+    send_now(bot, text).await?;
     Ok(())
 }
 
@@ -1360,7 +1432,8 @@ async fn image_help(
     _data: MatchData,
     _state: &MemesState,
 ) -> Result<()> {
-    bot.send(
+    send_now(
+        bot,
         "简单图片操作（仅 Rust 后端；图片和指令放同一条消息）：\n\
 1. 水平翻转/左翻/右翻\n\
 2. 竖直翻转/上翻/下翻\n\
@@ -1389,7 +1462,7 @@ async fn flip_horizontal(
         return Ok(());
     };
     let Some(image) = images.first() else {
-        bot.send("请附带一张图片。").await?;
+        send_now(bot, "请附带一张图片。").await?;
         return Ok(());
     };
     send_image_result(bot, &config, api.flip_horizontal(image).await).await
@@ -1408,7 +1481,7 @@ async fn flip_vertical(
         return Ok(());
     };
     let Some(image) = images.first() else {
-        bot.send("请附带一张图片。").await?;
+        send_now(bot, "请附带一张图片。").await?;
         return Ok(());
     };
     send_image_result(bot, &config, api.flip_vertical(image).await).await
@@ -1427,7 +1500,7 @@ async fn rotate_image(
         return Ok(());
     };
     let Some(image) = images.first() else {
-        bot.send("请附带一张图片。").await?;
+        send_now(bot, "请附带一张图片。").await?;
         return Ok(());
     };
     let degrees = match data.args.trim() {
@@ -1435,7 +1508,7 @@ async fn rotate_image(
         value => match value.parse::<f32>() {
             Ok(value) => Some(value),
             Err(_) => {
-                bot.send("角度必须是数字，例如：旋转 90").await?;
+                send_now(bot, "角度必须是数字，例如：旋转 90").await?;
                 return Ok(());
             }
         },
@@ -1456,13 +1529,13 @@ async fn resize_image(
         return Ok(());
     };
     let Some(image) = images.first() else {
-        bot.send("请附带一张图片。").await?;
+        send_now(bot, "请附带一张图片。").await?;
         return Ok(());
     };
     let value = data.args.trim();
     let (width, height) = if let Some(percent) = value.strip_suffix('%') {
         let Ok(percent) = percent.parse::<f64>() else {
-            bot.send("缩放格式示例：100x100、100x、50%").await?;
+            send_now(bot, "缩放格式示例：100x100、100x、50%").await?;
             return Ok(());
         };
         let info = match api.inspect_image(image).await {
@@ -1481,13 +1554,13 @@ async fn resize_image(
         let width_text = parts.next().unwrap_or("").trim();
         let height_text = parts.next().unwrap_or("").trim();
         if width_text.is_empty() && height_text.is_empty() {
-            bot.send("缩放格式示例：100x100、100x、50%").await?;
+            send_now(bot, "缩放格式示例：100x100、100x、50%").await?;
             return Ok(());
         }
         let width = width_text.parse::<i32>().ok();
         let height = height_text.parse::<i32>().ok();
         if width.is_none() && height.is_none() {
-            bot.send("缩放格式示例：100x100、100x、50%").await?;
+            send_now(bot, "缩放格式示例：100x100、100x、50%").await?;
             return Ok(());
         }
         (width, height)
@@ -1508,7 +1581,7 @@ async fn crop_image(
         return Ok(());
     };
     let Some(image) = images.first() else {
-        bot.send("请附带一张图片。").await?;
+        send_now(bot, "请附带一张图片。").await?;
         return Ok(());
     };
     let value = data.args.trim();
@@ -1530,7 +1603,7 @@ async fn crop_image(
         }
     };
     let Some((width, height)) = parse_crop_size(value, info.width, info.height) else {
-        bot.send("裁剪格式示例：100x100、2:1、0,0,100,100").await?;
+        send_now(bot, "裁剪格式示例：100x100、2:1、0,0,100,100").await?;
         return Ok(());
     };
     let left = (i32::try_from(info.width).unwrap_or(i32::MAX) - width) / 2;
@@ -1559,7 +1632,7 @@ async fn grayscale_image(
         return Ok(());
     };
     let Some(image) = images.first() else {
-        bot.send("请附带一张图片。").await?;
+        send_now(bot, "请附带一张图片。").await?;
         return Ok(());
     };
     send_image_result(bot, &config, api.grayscale(image).await).await
@@ -1578,7 +1651,7 @@ async fn invert_image(
         return Ok(());
     };
     let Some(image) = images.first() else {
-        bot.send("请附带一张图片。").await?;
+        send_now(bot, "请附带一张图片。").await?;
         return Ok(());
     };
     send_image_result(bot, &config, api.invert(image).await).await
@@ -1615,7 +1688,7 @@ async fn merge_images(
         return Ok(());
     };
     if images.len() < 2 {
-        bot.send("拼接至少需要两张图片。").await?;
+        send_now(bot, "拼接至少需要两张图片。").await?;
         return Ok(());
     }
     let result = if horizontal {
@@ -1639,7 +1712,7 @@ async fn gif_split(
         return Ok(());
     };
     let Some(image) = images.first() else {
-        bot.send("请附带一张 GIF 图片。").await?;
+        send_now(bot, "请附带一张 GIF 图片。").await?;
         return Ok(());
     };
     send_images_result(bot, &config, api.gif_split(image).await, 10).await
@@ -1658,7 +1731,7 @@ async fn gif_merge(
         return Ok(());
     };
     if images.len() < 2 {
-        bot.send("gif合成至少需要两张图片。").await?;
+        send_now(bot, "gif合成至少需要两张图片。").await?;
         return Ok(());
     }
     let duration = match data.args.trim() {
@@ -1666,7 +1739,7 @@ async fn gif_merge(
         value => match value.parse::<f32>() {
             Ok(value) => Some(value),
             Err(_) => {
-                bot.send("帧间隔必须是数字，例如：gif合成 0.1").await?;
+                send_now(bot, "帧间隔必须是数字，例如：gif合成 0.1").await?;
                 return Ok(());
             }
         },
@@ -1687,7 +1760,7 @@ async fn gif_reverse(
         return Ok(());
     };
     let Some(image) = images.first() else {
-        bot.send("请附带一张 GIF 图片。").await?;
+        send_now(bot, "请附带一张 GIF 图片。").await?;
         return Ok(());
     };
     send_image_result(bot, &config, api.gif_reverse(image).await).await
@@ -1706,7 +1779,7 @@ async fn gif_change_duration(
         return Ok(());
     };
     let Some(image) = images.first() else {
-        bot.send("请附带一张 GIF 图片。").await?;
+        send_now(bot, "请附带一张 GIF 图片。").await?;
         return Ok(());
     };
     let info = match api.inspect_image(image).await {
@@ -1717,13 +1790,14 @@ async fn gif_change_duration(
         }
     };
     let Some(duration) = parse_gif_duration(data.args.trim(), info.average_duration) else {
-        bot.send("变速格式示例：0.5x、50%、20fps、0.05s").await?;
+        send_now(bot, "变速格式示例：0.5x、50%、20fps、0.05s").await?;
         return Ok(());
     };
     if duration < 0.02 {
-        bot.send(format!(
-            "帧间隔必须大于 0.02 秒（不超过 50 FPS），当前 {duration:.3} 秒。"
-        ))
+        send_now(
+            bot,
+            format!("帧间隔必须大于 0.02 秒（不超过 50 FPS），当前 {duration:.3} 秒。"),
+        )
         .await?;
         return Ok(());
     }
@@ -1762,14 +1836,14 @@ async fn operation_images(
     let sources = match inputs::ordered_image_sources(bot, event, true, true).await {
         Ok(sources) => sources,
         Err(message) => {
-            bot.send(message).await?;
+            send_now(bot, message).await?;
             return Ok(None);
         }
     };
     match inputs::read_images(bot, event, context, &sources).await {
         Ok(images) => Ok(Some(images.into_iter().map(|image| image.data).collect())),
         Err(message) => {
-            bot.send(message).await?;
+            send_now(bot, message).await?;
             Ok(None)
         }
     }
@@ -1782,7 +1856,7 @@ async fn send_image_result(
 ) -> Result<()> {
     match result {
         Ok(bytes) => {
-            bot.send_image(bytes).await?;
+            send_image_now(bot, bytes).await?;
         }
         Err(error) => {
             reply_api_error(bot, config, &error).await?;
@@ -1801,15 +1875,14 @@ async fn send_images_result(
         Ok(images) => {
             let total = images.len();
             if total == 0 {
-                bot.send("服务没有返回图片。").await?;
+                send_now(bot, "服务没有返回图片。").await?;
                 return Ok(());
             }
             for image in images.into_iter().take(limit) {
-                bot.send_image(image).await?;
+                send_image_now(bot, image).await?;
             }
             if total > limit {
-                bot.send(format!("共 {total} 张，已发送前 {limit} 张。"))
-                    .await?;
+                send_now(bot, format!("共 {total} 张，已发送前 {limit} 张。")).await?;
             }
         }
         Err(error) => {
@@ -2012,13 +2085,15 @@ fn context_and_config(state: &MemesState) -> Result<(PluginContext, Config)> {
 async fn ready(bot: &Bot, state: &MemesState) -> Result<Option<(PluginContext, Config)>> {
     let (context, config) = context_and_config(state)?;
     if generator::will_auto_install(&context, &config).await {
-        bot.send("本机 meme-generator 未运行，正在自动安装/启动，可能耗时数分钟。")
-            .await?;
+        send_now(
+            bot,
+            "本机 meme-generator 未运行，正在自动安装/启动，可能耗时数分钟。",
+        )
+        .await?;
     }
     if let Err(error) = generator::ensure(&state.generator, &context, &config).await {
         tracing::warn!(error = %error, "自动准备 meme-generator 失败");
-        bot.send(format!("自动准备 meme-generator 失败：{error:#}"))
-            .await?;
+        send_now(bot, format!("自动准备 meme-generator 失败：{error:#}")).await?;
         return Ok(None);
     }
     Ok(Some((context, config)))
@@ -2181,7 +2256,7 @@ async fn load_infos(
 
 async fn reply_api_error(bot: &Bot, config: &Config, error: &ApiError) -> Result<()> {
     tracing::warn!(error = %error, "meme generator request failed");
-    bot.send(error.user_message(&config.api_url)).await?;
+    send_now(bot, error.user_message(&config.api_url)).await?;
     Ok(())
 }
 
@@ -2342,8 +2417,12 @@ macro_rules! meme_command {
             CmdState(state): CmdState<Arc<MemesState>>,
         ) -> CommandResult {
             let event = snapshot.as_event();
-            $inner(&bot, &event, data, &state).await?;
-            Ok(())
+            SEND_CONTEXT
+                .scope(send_context(&event), async {
+                    $inner(&bot, &event, data, &state).await?;
+                    Ok(())
+                })
+                .await
         })+
     };
 }
@@ -3884,11 +3963,74 @@ mod input_tests {
     }
 
     #[tokio::test]
+    async fn onebot_command_reply_is_active_not_quoted() {
+        let mock = start_mock().await;
+        let (_host, _plugin, mounted) = loaded_plugin(&mock.base_url).await;
+        let test = connected_test();
+        let (raw, domain) = onebot_domain(vec![MessageSegment::text("标签列表")], "标签列表");
+        let event = Event::with_domain(&raw, Some(&domain));
+        let data = MatchData::new("标签列表".into()).with_args("".into());
+        test.call_command_with(mounted.mounted(), "标签列表", &event, data)
+            .await
+            .unwrap();
+
+        let action = test
+            .actions()
+            .into_iter()
+            .find(|action| {
+                action["action"]
+                    .as_str()
+                    .is_some_and(|name| name.starts_with("send"))
+            })
+            .expect("send action");
+        assert!(
+            action.get("reply_current").is_none(),
+            "OneBot 命令回复不应引用触发消息: {action}"
+        );
+        assert!(action["params"].get("message_id").is_none());
+    }
+
+    #[tokio::test]
+    async fn qq_official_command_reply_keeps_passive_context() {
+        let mock = start_mock().await;
+        let (_host, _plugin, mounted) = loaded_plugin(&mock.base_url).await;
+        let test = TestBot::new().in_private(789);
+        let raw = json!({
+            "platform": "qq_official",
+            "post_type": "message",
+            "user_id": "789BBEAE7C5853743BEDC07EEFF3B37E",
+            "message_type": "private",
+            "raw_message": "标签列表",
+            "self_id": 102679542,
+            "msg_id": "qq-msg-1",
+            "event_id": "qq-event-1"
+        });
+        let event = Event::new(&raw);
+        let data = MatchData::new("标签列表".into()).with_args("".into());
+        test.call_command_with(mounted.mounted(), "标签列表", &event, data)
+            .await
+            .unwrap();
+
+        let action = test
+            .actions()
+            .into_iter()
+            .find(|action| {
+                action["action"]
+                    .as_str()
+                    .is_some_and(|name| name.starts_with("send"))
+            })
+            .expect("send action");
+        assert_eq!(action["reply_current"], true);
+    }
+
+    #[tokio::test]
     async fn image_operation_command_uses_current_image() {
         let mock = start_mock().await;
         let (_host, plugin, mounted) = loaded_plugin(&mock.base_url).await;
         let test = TestBot::new().in_group(123);
+        test.connect_route(RuntimeBotRoute::new("onebot", "test-instance", "10000"));
         let mut raw = group_event(123, 456, "水平翻转");
+        raw["platform"] = json!("onebot");
         raw["route"] = json!({
             "platform": "onebot",
             "instance_id": "test-instance",
