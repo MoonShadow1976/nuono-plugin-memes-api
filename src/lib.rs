@@ -121,7 +121,7 @@ const RESERVED_COMMANDS: &[&str] = &[
 ];
 
 const PLUGIN_ID: &str = "nuono-plugin-memes-api";
-const PLUGIN_VERSION: &str = "1.6.4";
+const PLUGIN_VERSION: &str = "1.6.5";
 
 struct MemesState {
     context: PluginContext,
@@ -4059,6 +4059,26 @@ mod input_tests {
             })
             .expect("send action");
         assert_eq!(action["reply_current"], true);
+    }
+
+    #[tokio::test]
+    async fn failed_image_source_is_skipped_and_next_is_used() {
+        let mock = start_mock().await;
+        let (_host, plugin, _mounted) = loaded_plugin(&mock.base_url).await;
+        let test = connected_test();
+        let (raw, domain) = onebot_domain(vec![MessageSegment::text("表情 要图")], "表情 要图");
+        let event = Event::with_domain(&raw, Some(&domain));
+        let context = plugin.context();
+        let sources = vec![
+            format!("{}/missing-image.png", mock.base_url),
+            format!("{}/image/result", mock.base_url),
+        ];
+
+        let images = inputs::read_images(test.bot(), &event, &context, &sources)
+            .await
+            .unwrap();
+        assert_eq!(images.len(), 1, "404 的图片应被跳过，继续读取下一张");
+        assert_eq!(images[0].data, sample_png());
     }
 
     #[tokio::test]

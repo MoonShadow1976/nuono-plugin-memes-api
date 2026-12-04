@@ -366,7 +366,7 @@ pub(crate) async fn read_images(
         .ok_or_else(|| "事件缺少机器人路由，无法读取图片".to_string())?;
     let message_id = event.message_id_str();
     let mut images = Vec::with_capacity(sources.len());
-    for (index, source) in sources.iter().enumerate() {
+    for source in sources {
         let bytes = match bot
             .read_inbound_image(
                 &route,
@@ -387,18 +387,27 @@ pub(crate) async fn read_images(
                 match download_image_direct(context, source).await {
                     Ok(bytes) => bytes,
                     Err(fallback_error) => {
-                        return Err(format!(
-                            "读取第 {} 张图片失败：{error}；直接下载也失败：{fallback_error}",
-                            index + 1
-                        ));
+                        tracing::warn!(
+                            source = %source,
+                            error = %error,
+                            fallback_error = %fallback_error,
+                            "直接下载也失败，跳过该图片"
+                        );
+                        continue;
                     }
                 }
             }
         };
         images.push(ImageInput {
-            name: format!("image{}", index + 1),
+            name: format!("image{}", images.len() + 1),
             data: bytes,
         });
+    }
+    if images.is_empty() {
+        tracing::warn!(
+            requested = sources.len(),
+            "所有入站图片读取失败，交给后续头像/缺图兜底"
+        );
     }
     Ok(images)
 }
