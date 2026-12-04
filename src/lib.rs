@@ -17,12 +17,12 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use anyhow::Result;
 use nuono_plugin::domain::IdentityRef;
 use nuono_plugin::prelude::*;
 use nuono_plugin::serde_json::json;
 use nuono_plugin::tracing;
-use nuono_plugin::CommandResult;
-use anyhow::Result;
+use nuono_plugin::{CommandResult, PluginStatusMetric, PluginStatusRequest};
 
 use api::{ApiError, Backend, ImageInput, MemeApi, MemeInfo, build_http};
 use config::Config;
@@ -44,11 +44,13 @@ const HELP: &str = "表情包制作（meme-generator API）
 关键词和文字之间不强制空格，例如 测试你好 也可以命中 测试。
 选项示例：--expression happy、-e happy；也可省略前缀：对称 上、对称 direction top；-- 之后全按文字
 快捷指令可直接使用，例如：爱丽丝说 你好、一直一直、低情商 我饿了 高情商 我也饿了
-图片表情：把图片和指令放在同一条消息里发送；支持 @用户、自己、回复图片。
-图片不足时自动用发送者头像补位；文字不足时使用模板默认文字。
+图片表情：把图片和指令放在同一条消息里发送；支持 @用户、自己、回复图片（包括机器人自己发出的图）。
+图片不足时自动用发送者头像补位；文字不足时使用模板默认文字。回复会直接发送，不自动引用原消息。
 后端：api_type 支持 auto / py / rs；Python 与 Rust 版 meme-generator 均可，图片操作仅 Rust 版支持。
 发送「表情列表」绘制全部表情总览；「表情帮助」绘制本帮助图；「表情搜索 <词>」查找；「表情详情 <关键词>」查看选项和快捷指令；「表情更新」刷新服务端列表。
-「标签列表」绘制标签总览；「禁用标签 <标签>」「启用标签 <标签>」按标签禁用；「禁用表情 <名称>」「启用表情 <名称>」单独禁用。
+「标签列表」绘制标签总览；「禁用标签 <标签1,标签2>」「启用标签 <标签1,标签2>」按标签禁用；「禁用表情 <名称1,名称2>」「启用表情 <名称1,名称2>」单独禁用。多个名称可用逗号或空格分隔。
+「启用表情」可以覆盖标签禁用；再次禁用该表情所属的任一标签时，这个覆盖会被取消。
+发送「nuono状态」查看插件公开统计：可用表情、今日使用、昨日使用。
 发送「图片操作」查看翻转、缩放、裁剪、拼接和 GIF 编辑。";
 
 const RESERVED_COMMANDS: &[&str] = &[
@@ -116,13 +118,14 @@ const RESERVED_COMMANDS: &[&str] = &[
 ];
 
 const PLUGIN_ID: &str = "nuono-plugin-memes-api";
-const PLUGIN_VERSION: &str = "1.5.1";
+const PLUGIN_VERSION: &str = "1.6.0";
 
 struct MemesState {
     context: PluginContext,
     infos: RwLock<Option<Arc<Vec<MemeInfo>>>>,
     backend: RwLock<Option<Backend>>,
     tags: RwLock<TagSettings>,
+    usage: RwLock<UsageStats>,
     generator: GeneratorManager,
 }
 
@@ -133,17 +136,70 @@ impl MemesState {
             infos: RwLock::new(None),
             backend: RwLock::new(None),
             tags: RwLock::new(TagSettings::default()),
+            usage: RwLock::new(UsageStats::default()),
             generator: GeneratorManager::default(),
         }
     }
 }
 
+/// 单日内成功制作表情的次数；按 UTC+08 划分自然日，和宿主状态卡一致。
+///
+/// 只保存在进程内，不新建数据库；宿主重启后清零。
+#[derive(Debug, Default)]
+struct UsageStats {
+    day: i64,
+    today: u64,
+    yesterday: u64,
+}
+
+impl UsageStats {
+    fn roll(&mut self, day: i64) {
+        if self.day == day {
+            return;
+        }
+        if self.day != 0 && day == self.day + 1 {
+            self.yesterday = self.today;
+        } else {
+            self.yesterday = 0;
+        }
+        self.today = 0;
+        self.day = day;
+    }
+
+    fn record(&mut self) {
+        self.roll(current_day());
+        self.today = self.today.saturating_add(1);
+    }
+
+    fn snapshot(&mut self) -> (u64, u64) {
+        self.roll(current_day());
+        (self.today, self.yesterday)
+    }
+}
+
+const STATS_UTC_OFFSET_SECS: u64 = 8 * 3600;
+
+fn current_day() -> i64 {
+    let seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    ((seconds + STATS_UTC_OFFSET_SECS) / 86_400) as i64
+}
+
 #[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
 struct TagSettings {
+    /// 被禁用的标签（小写保存）。
     #[serde(default)]
     disabled: Vec<String>,
+    /// 被单独禁用的表情 key。
     #[serde(default)]
     disabled_keys: Vec<String>,
+    /// 在标签被禁用的情况下，仍被管理员单独启用的表情 key。
+    ///
+    /// 这是标签禁用的例外；再次禁用该表情所属的任一标签时会被清掉。
+    #[serde(default)]
+    enabled_keys: Vec<String>,
 }
 
 impl TagSettings {
@@ -154,6 +210,26 @@ impl TagSettings {
 
     fn is_key_disabled(&self, key: &str) -> bool {
         self.disabled_keys.iter().any(|item| item == key)
+    }
+
+    fn is_key_enabled(&self, key: &str) -> bool {
+        self.enabled_keys.iter().any(|item| item == key)
+    }
+
+    fn blocked_tags(&self, info: &MemeInfo) -> Vec<String> {
+        info.tags
+            .iter()
+            .filter(|tag| self.is_disabled(tag))
+            .cloned()
+            .collect()
+    }
+
+    /// 单个表情是否被禁用。单独启用优先于单独禁用和标签禁用。
+    fn is_blocked(&self, info: &MemeInfo) -> bool {
+        if self.is_key_enabled(&info.key) {
+            return false;
+        }
+        self.is_key_disabled(&info.key) || info.tags.iter().any(|tag| self.is_disabled(tag))
     }
 }
 
@@ -172,17 +248,6 @@ impl Memes {
     fn context(&self) -> PluginContext {
         self.state().context.clone()
     }
-}
-
-/// 让宿主按统一事件上下文补齐当前消息的引用回复字段。
-///
-/// 平台差异（OneBot 的 reply 段、QQ 官方的被动回复 msg_id/event_id 等）由宿主
-/// 根据 `reply_current` 和领域事件统一处理，插件不再手写平台私有字段。
-fn reply_current(mut response: PluginResponse) -> PluginResponse {
-    if let PluginResponse::Reply(action) = &mut response {
-        action["reply_current"] = Value::Bool(true);
-    }
-    response
 }
 
 async fn handle_make(
@@ -204,9 +269,7 @@ async fn handle_make(
         Err(error) => {
             tracing::warn!(error = %error, "读取表情列表失败");
             if report_errors {
-                return Ok(reply_current(
-                    event.reply_text(error.user_message(&config.api_url)),
-                ));
+                return Ok(event.reply_text(error.user_message(&config.api_url)));
             }
             return Ok(PluginResponse::Continue);
         }
@@ -217,23 +280,32 @@ async fn handle_make(
         Ok(Some(resolved)) => resolved,
         Ok(None) => return Ok(PluginResponse::Continue),
         Err(message) => {
-            return Ok(reply_current(event.reply_text(message)));
+            return Ok(event.reply_text(message));
         }
     };
     if let Some(word) = blocked_word(config, args) {
-        return Ok(reply_current(event.reply_text(format!(
-            "输入包含违禁词「{word}」，已拒绝绘制。"
-        ))));
+        return Ok(event.reply_text(format!("输入包含违禁词「{word}」，已拒绝绘制。")));
     }
     let info = resolved.info.clone();
     let mut texts = resolved.texts;
     let avatars = avatars_for_texts(event, &mut texts);
     fill_texts_from_mentions(event, &info, &mut texts);
-    let sources = inputs::ordered_image_sources(
-        event,
-        config.allow_reply_images,
-        config.allow_message_images,
-    );
+    // 纯文字模板不需要图片；不要为了读取引用图而让一条纯文字表情失败。
+    let sources = if info.params.max_images == 0 {
+        Vec::new()
+    } else {
+        match inputs::ordered_image_sources(
+            bot,
+            event,
+            config.allow_reply_images,
+            config.allow_message_images,
+        )
+        .await
+        {
+            Ok(sources) => sources,
+            Err(message) => return Ok(event.reply_text(message)),
+        }
+    };
     match prepare_meme(
         bot,
         event,
@@ -250,13 +322,14 @@ async fn handle_make(
     )
     .await?
     {
-        MemeOutcome::Image(bytes) => Ok(reply_current(
-            event.reply(MessageSegment::image(format!(
+        MemeOutcome::Image(bytes) => {
+            record_usage(state);
+            Ok(event.reply(MessageSegment::image(format!(
                 "base64://{}",
                 STANDARD.encode(bytes)
-            ))),
-        )),
-        MemeOutcome::Text(message) => Ok(reply_current(event.reply_text(message))),
+            ))))
+        }
+        MemeOutcome::Text(message) => Ok(event.reply_text(message)),
     }
 }
 
@@ -316,13 +389,9 @@ async fn list_templates(
     let items = infos
         .iter()
         .map(|info| {
-            let blocked_tags = info
-                .tags
-                .iter()
-                .filter(|tag| settings.is_disabled(tag))
-                .cloned()
-                .collect::<Vec<_>>();
-            let key_blocked = settings.is_key_disabled(&info.key);
+            let blocked_tags = settings.blocked_tags(info);
+            let enabled_override = settings.is_key_enabled(&info.key);
+            let key_blocked = settings.is_key_disabled(&info.key) && !enabled_override;
             let mut reasons = Vec::new();
             if let Some(reason) = type_block_reason(&config, info) {
                 reasons.push(reason.to_string());
@@ -330,7 +399,7 @@ async fn list_templates(
             if key_blocked {
                 reasons.push("单独禁用".to_string());
             }
-            if !blocked_tags.is_empty() {
+            if !blocked_tags.is_empty() && !enabled_override {
                 reasons.push(format!("标签：{}", blocked_tags.join("、")));
             }
             render::MemeListItem {
@@ -392,18 +461,15 @@ async fn template_detail(
             .await?;
         return Ok(());
     }
-    let (key_blocked, blocked) = {
+    let (key_blocked, enabled_override, blocked) = {
         let settings = lock_read(&state.tags);
         (
             settings.is_key_disabled(&info.key),
-            info.tags
-                .iter()
-                .filter(|tag| settings.is_disabled(tag))
-                .cloned()
-                .collect::<Vec<_>>(),
+            settings.is_key_enabled(&info.key),
+            settings.blocked_tags(info),
         )
     };
-    if key_blocked {
+    if key_blocked && !enabled_override {
         bot.send(format!(
             "表情 {} 已被单独禁用。管理员可发送「启用表情 {}」恢复。",
             info.key, info.key
@@ -411,12 +477,13 @@ async fn template_detail(
         .await?;
         return Ok(());
     }
-    if !blocked.is_empty() {
+    if !blocked.is_empty() && !enabled_override {
         bot.send(format!(
-            "表情 {} 已被标签「{}」禁用。管理员可发送「启用标签 {}」恢复。",
+            "表情 {} 已被标签「{}」禁用。管理员可发送「启用标签 {}」恢复，或「启用表情 {}」单独放行。",
             info.key,
             blocked.join("、"),
-            blocked.join(" ")
+            blocked.join(" "),
+            info.key
         ))
         .await?;
         return Ok(());
@@ -461,6 +528,12 @@ async fn template_detail(
             .collect::<Vec<_>>()
             .join("、");
         lines.push(format!("快捷：{shortcuts}"));
+    }
+    if enabled_override && !blocked.is_empty() {
+        lines.push(format!(
+            "已通过「启用表情」覆盖标签禁用：{}",
+            blocked.join("、")
+        ));
     }
     let mut detail_body = lines.join("\n");
     let usage = format!("用法：表情 {} [选项] 文字1|文字2", first_keyword(info));
@@ -600,8 +673,17 @@ async fn disable_tags(
         .await?;
         return Ok(());
     }
+    let affected_keys = infos
+        .iter()
+        .filter(|info| {
+            info.tags
+                .iter()
+                .any(|tag| tags.contains(&tag.trim().to_lowercase()))
+        })
+        .map(|info| info.key.clone())
+        .collect::<std::collections::HashSet<_>>();
     let mut changed = Vec::new();
-    {
+    let revoked = {
         let mut settings = lock_write(&state.tags);
         for tag in &tags {
             if !settings.disabled.contains(tag) {
@@ -611,8 +693,16 @@ async fn disable_tags(
         }
         settings.disabled.sort();
         settings.disabled.dedup();
-    }
-    if changed.is_empty() {
+
+        // 即使标签之前已经禁用，也要取消这些标签下“单独启用”的表情，
+        // 这样再次发送「禁用标签」能重新压过「启用表情」。
+        let before = settings.enabled_keys.len();
+        settings
+            .enabled_keys
+            .retain(|key| !affected_keys.contains(key));
+        before - settings.enabled_keys.len()
+    };
+    if changed.is_empty() && revoked == 0 {
         bot.send(format!("标签 {} 已经处于禁用状态。", tags.join("、")))
             .await?;
         return Ok(());
@@ -623,14 +713,21 @@ async fn disable_tags(
         .filter(|info| {
             info.tags
                 .iter()
-                .any(|tag| tags.contains(&tag.to_lowercase()))
+                .any(|tag| tags.contains(&tag.trim().to_lowercase()))
         })
         .count();
-    bot.send(format!(
-        "已禁用标签：{}，影响 {affected} 个表情。发送「标签列表」查看状态。",
-        changed.join("、")
-    ))
-    .await?;
+    let mut message = if changed.is_empty() {
+        format!("标签 {} 已处于禁用状态", tags.join("、"))
+    } else {
+        format!("已禁用标签：{}", changed.join("、"))
+    };
+    if revoked > 0 {
+        message.push_str(&format!("，并取消了 {revoked} 个单独启用覆盖"));
+    }
+    message.push_str(&format!(
+        "，影响 {affected} 个表情。发送「标签列表」查看状态。"
+    ));
+    bot.send(message).await?;
     Ok(())
 }
 
@@ -676,9 +773,10 @@ async fn disable_meme(
     data: MatchData,
     state: &MemesState,
 ) -> Result<()> {
-    let query = data.args.trim();
-    if query.is_empty() {
-        bot.send("用法：禁用表情 <表情名称>").await?;
+    let raw = data.args.trim();
+    if raw.is_empty() {
+        bot.send("用法：禁用表情 <名称1,名称2>；多个名称用逗号或空格分隔。")
+            .await?;
         return Ok(());
     }
     let Some((context, config)) = ready(bot, state).await? else {
@@ -691,30 +789,60 @@ async fn disable_meme(
             return Ok(());
         }
     };
-    let Some(info) = args::find_meme(
-        infos.as_slice(),
-        query.trim_matches(|character| matches!(character, '<' | '>' | '《' | '》')),
-    ) else {
-        bot.send(format!("未找到表情「{query}」。")).await?;
+    let (targets, unknown) = find_memes(infos.as_slice(), raw);
+    if !unknown.is_empty() {
+        bot.send(format!(
+            "未找到表情：{}。发送「表情列表」查看名称。",
+            unknown.join("、")
+        ))
+        .await?;
         return Ok(());
-    };
-    let key = info.key.clone();
-    let mut changed = false;
+    }
+    if targets.is_empty() {
+        bot.send("没有可禁用的表情名称。").await?;
+        return Ok(());
+    }
+
+    let mut changed = Vec::new();
+    let mut revoked = Vec::new();
+    let mut already = Vec::new();
     {
         let mut settings = lock_write(&state.tags);
-        if !settings.disabled_keys.contains(&key) {
-            settings.disabled_keys.push(key.clone());
-            settings.disabled_keys.sort();
-            changed = true;
+        for info in &targets {
+            let key = &info.key;
+            if let Some(index) = settings.enabled_keys.iter().position(|item| item == key) {
+                settings.enabled_keys.remove(index);
+                revoked.push(key.clone());
+            }
+            if settings.disabled_keys.contains(key) {
+                if !revoked.iter().any(|item| item == key) {
+                    already.push(key.clone());
+                }
+            } else {
+                settings.disabled_keys.push(key.clone());
+                changed.push(key.clone());
+            }
         }
+        settings.disabled_keys.sort();
+        settings.disabled_keys.dedup();
     }
-    if !changed {
-        bot.send(format!("表情 {key} 已经是禁用状态。")).await?;
+    if changed.is_empty() && revoked.is_empty() {
+        bot.send(format!("表情 {} 已经是禁用状态。", already.join("、")))
+            .await?;
         return Ok(());
     }
     save_tag_settings(state, &context).await?;
-    bot.send(format!("已禁用表情：{}（{key}）。", first_keyword(info)))
-        .await?;
+    let labels = targets
+        .iter()
+        .filter(|info| changed.contains(&info.key) || revoked.contains(&info.key))
+        .map(|info| format!("{}（{}）", first_keyword(info), info.key))
+        .collect::<Vec<_>>();
+    let mut message = format!("已禁用表情：{}", labels.join("、"));
+    if !revoked.is_empty() {
+        message.push_str(&format!("，同时取消了 {} 个单独启用覆盖", revoked.len()));
+    }
+    message.push('。');
+    bot.send(message).await?;
     Ok(())
 }
 
@@ -724,9 +852,10 @@ async fn enable_meme(
     data: MatchData,
     state: &MemesState,
 ) -> Result<()> {
-    let query = data.args.trim();
-    if query.is_empty() {
-        bot.send("用法：启用表情 <表情名称>").await?;
+    let raw = data.args.trim();
+    if raw.is_empty() {
+        bot.send("用法：启用表情 <名称1,名称2>；多个名称用逗号或空格分隔。")
+            .await?;
         return Ok(());
     }
     let Some((context, config)) = ready(bot, state).await? else {
@@ -739,29 +868,74 @@ async fn enable_meme(
             return Ok(());
         }
     };
-    let Some(info) = args::find_meme(
-        infos.as_slice(),
-        query.trim_matches(|character| matches!(character, '<' | '>' | '《' | '》')),
-    ) else {
-        bot.send(format!("未找到表情「{query}」。")).await?;
+    let (targets, unknown) = find_memes(infos.as_slice(), raw);
+    if !unknown.is_empty() {
+        bot.send(format!(
+            "未找到表情：{}。发送「表情列表」查看名称。",
+            unknown.join("、")
+        ))
+        .await?;
         return Ok(());
-    };
-    let key = info.key.clone();
-    let mut changed = false;
+    }
+    if targets.is_empty() {
+        bot.send("没有可启用的表情名称。").await?;
+        return Ok(());
+    }
+
+    let mut changed = Vec::new();
+    let mut overridden = Vec::new();
     {
         let mut settings = lock_write(&state.tags);
-        if let Some(index) = settings.disabled_keys.iter().position(|item| item == &key) {
-            settings.disabled_keys.remove(index);
-            changed = true;
+        for info in &targets {
+            let key = &info.key;
+            let tag_blocked = info.tags.iter().any(|tag| settings.is_disabled(tag));
+            let key_disabled = settings.is_key_disabled(key);
+            if !tag_blocked && !key_disabled {
+                continue;
+            }
+            if let Some(index) = settings.disabled_keys.iter().position(|item| item == key) {
+                settings.disabled_keys.remove(index);
+            }
+            if tag_blocked {
+                if !settings.is_key_enabled(key) {
+                    settings.enabled_keys.push(key.clone());
+                }
+                overridden.push(key.clone());
+            } else if let Some(index) = settings.enabled_keys.iter().position(|item| item == key) {
+                settings.enabled_keys.remove(index);
+            }
+            changed.push(key.clone());
         }
+        settings.enabled_keys.sort();
+        settings.enabled_keys.dedup();
     }
-    if !changed {
-        bot.send(format!("表情 {key} 没有被单独禁用。")).await?;
+    if changed.is_empty() {
+        bot.send(format!(
+            "表情 {} 没有被禁用。",
+            targets
+                .iter()
+                .map(|info| format!("{}（{}）", first_keyword(info), info.key))
+                .collect::<Vec<_>>()
+                .join("、")
+        ))
+        .await?;
         return Ok(());
     }
     save_tag_settings(state, &context).await?;
-    bot.send(format!("已启用表情：{}（{key}）。", first_keyword(info)))
-        .await?;
+    let labels = targets
+        .iter()
+        .filter(|info| changed.contains(&info.key))
+        .map(|info| format!("{}（{}）", first_keyword(info), info.key))
+        .collect::<Vec<_>>();
+    let mut message = format!("已启用表情：{}", labels.join("、"));
+    if !overridden.is_empty() {
+        message.push_str(&format!(
+            "，其中 {} 个将覆盖标签禁用；再次禁用对应标签会重新禁用它们",
+            overridden.len()
+        ));
+    }
+    message.push('。');
+    bot.send(message).await?;
     Ok(())
 }
 
@@ -843,7 +1017,7 @@ async fn list_tags(
 
 fn parse_tags(raw: &str) -> Vec<String> {
     let mut tags = Vec::new();
-    for part in raw.split([',', '，', '、', ';', '；', ' ', '\t', '\n']) {
+    for part in raw.split([',', '，', '、', ';', '；', '|', ' ', '\t', '\n']) {
         let tag = part
             .trim()
             .trim_matches(|character| {
@@ -859,6 +1033,58 @@ fn parse_tags(raw: &str) -> Vec<String> {
         }
     }
     tags
+}
+
+fn trim_meme_brackets(value: &str) -> &str {
+    value
+        .trim()
+        .trim_matches(|character| {
+            matches!(
+                character,
+                '<' | '>' | '《' | '》' | '「' | '」' | '【' | '】'
+            )
+        })
+        .trim()
+}
+
+/// 解析一个或多个表情名称。整个参数先按单个名称匹配，匹配不到再按逗号/空格拆分。
+fn find_memes<'a>(infos: &'a [MemeInfo], raw: &str) -> (Vec<&'a MemeInfo>, Vec<String>) {
+    let raw = raw.trim();
+    let whole = trim_meme_brackets(raw);
+    let queries = if !whole.is_empty() && args::find_meme(infos, whole).is_some() {
+        vec![whole.to_string()]
+    } else {
+        raw.split([',', '，', '、', ';', '；', '|', ' ', '\t', '\n'])
+            .map(trim_meme_brackets)
+            .filter(|query| !query.is_empty())
+            .fold(Vec::<String>::new(), |mut queries, query| {
+                if !queries.iter().any(|item| item.eq_ignore_ascii_case(query)) {
+                    queries.push(query.to_string());
+                }
+                queries
+            })
+    };
+
+    let mut targets = Vec::new();
+    let mut unknown = Vec::new();
+    for query in queries {
+        match args::find_meme(infos, &query) {
+            Some(info) => {
+                if !targets.iter().any(|item: &&MemeInfo| item.key == info.key) {
+                    targets.push(info);
+                }
+            }
+            None => {
+                if !unknown
+                    .iter()
+                    .any(|item: &String| item.eq_ignore_ascii_case(&query))
+                {
+                    unknown.push(query);
+                }
+            }
+        }
+    }
+    (targets, unknown)
 }
 
 async fn search_memes(
@@ -986,11 +1212,20 @@ async fn random_meme(
             .await?;
         return Ok(());
     }
-    let sources = inputs::ordered_image_sources(
+    let sources = match inputs::ordered_image_sources(
+        bot,
         event,
         config.allow_reply_images,
         config.allow_message_images,
-    );
+    )
+    .await
+    {
+        Ok(sources) => sources,
+        Err(message) => {
+            bot.send(message).await?;
+            return Ok(());
+        }
+    };
 
     let mut candidates = Vec::new();
     for info in infos.iter() {
@@ -1041,7 +1276,10 @@ async fn random_meme(
     )
     .await?
     {
-        MemeOutcome::Image(bytes) => bot.send_image(bytes).await?,
+        MemeOutcome::Image(bytes) => {
+            record_usage(state);
+            bot.send_image(bytes).await?
+        }
         MemeOutcome::Text(message) => bot.send(message).await?,
     }
     Ok(())
@@ -1499,7 +1737,13 @@ async fn operation_images(
     event: &Event<'_>,
     context: &PluginContext,
 ) -> Result<Option<Vec<Vec<u8>>>> {
-    let sources = inputs::ordered_image_sources(event, true, true);
+    let sources = match inputs::ordered_image_sources(bot, event, true, true).await {
+        Ok(sources) => sources,
+        Err(message) => {
+            bot.send(message).await?;
+            return Ok(None);
+        }
+    };
     match inputs::read_images(bot, event, context, &sources).await {
         Ok(images) => Ok(Some(images.into_iter().map(|image| image.data).collect())),
         Err(message) => {
@@ -1746,10 +1990,8 @@ fn context_and_config(state: &MemesState) -> Result<(PluginContext, Config)> {
 async fn ready(bot: &Bot, state: &MemesState) -> Result<Option<(PluginContext, Config)>> {
     let (context, config) = context_and_config(state)?;
     if generator::will_auto_install(&context, &config).await {
-        bot.send(
-            "本机 meme-generator 未运行，正在自动安装/启动，可能耗时数分钟。",
-        )
-        .await?;
+        bot.send("本机 meme-generator 未运行，正在自动安装/启动，可能耗时数分钟。")
+            .await?;
     }
     if let Err(error) = generator::ensure(&state.generator, &context, &config).await {
         tracing::warn!(error = %error, "自动准备 meme-generator 失败");
@@ -1813,6 +2055,10 @@ async fn load_tag_settings(state: &MemesState, context: &PluginContext) {
             }
             settings.disabled.sort();
             settings.disabled.dedup();
+            settings.disabled_keys.sort();
+            settings.disabled_keys.dedup();
+            settings.enabled_keys.sort();
+            settings.enabled_keys.dedup();
             *lock_write(&state.tags) = settings;
         }
         Err(error) => {
@@ -1864,13 +2110,35 @@ fn visible_infos(state: &MemesState, infos: &[MemeInfo], config: &Config) -> Vec
     let settings = lock_read(&state.tags);
     infos
         .iter()
-        .filter(|info| {
-            type_block_reason(config, info).is_none()
-                && !settings.is_key_disabled(&info.key)
-                && !info.tags.iter().any(|tag| settings.is_disabled(tag))
-        })
+        .filter(|info| type_block_reason(config, info).is_none() && !settings.is_blocked(info))
         .cloned()
         .collect()
+}
+
+fn record_usage(state: &MemesState) {
+    lock_write(&state.usage).record();
+}
+
+/// 插件公开统计：只包含聚合数字，不含账号、群组或用户信息。
+///
+/// 表情数量来自已缓存的表情列表；没有缓存时省略该项，避免在状态卡回调的
+/// 400ms 预算内同步请求后端。
+fn status_metrics_impl(state: &MemesState) -> Vec<PluginStatusMetric> {
+    let mut metrics = Vec::new();
+    if let Ok(config) = state.context.typed_config::<Config>()
+        && let Some(infos) = lock_read(&state.infos).clone()
+    {
+        let settings = lock_read(&state.tags);
+        let count = infos
+            .iter()
+            .filter(|info| type_block_reason(&config, info).is_none() && !settings.is_blocked(info))
+            .count();
+        metrics.push(PluginStatusMetric::new("可用表情", count.to_string()));
+    }
+    let (today, yesterday) = lock_write(&state.usage).snapshot();
+    metrics.push(PluginStatusMetric::new("今日使用", today.to_string()));
+    metrics.push(PluginStatusMetric::new("昨日使用", yesterday.to_string()));
+    metrics
 }
 
 async fn load_infos(
@@ -2089,32 +2357,128 @@ meme_command! {
 
 fn build_commands(state: Arc<MemesState>) -> CommandGroup<Arc<MemesState>> {
     CommandGroup::with_state(state)
-        .command_with("表情用法", cmd_meme_usage, |c| c.aliases(["meme用法", "制作帮助"]).description("绘制表情包插件帮助图").usage("表情用法"))
-        .command_with("表情帮助", cmd_meme_help, |c| c.aliases(["插件帮助", "meme帮助"]).description("绘制表情包插件帮助图").usage("表情帮助"))
-        .command_with("表情列表", cmd_list_templates, |c| c.aliases(["表情包列表", "meme列表", "表情包制作"]).description("绘制全部表情总览图").usage("表情列表"))
-        .command_with("表情详情", cmd_template_detail, |c| c.aliases(["meme详情", "表情说明", "表情示例", "查看表情"]).description("查看某个表情的参数和默认文字").usage("表情详情 <关键词>"))
-        .command_with("禁用标签", cmd_disable_tags, |c| c.aliases(["关闭标签"]).permission(PermissionLevel::BotAdmin).description("按标签禁用一批表情").usage("禁用标签 <标签1,标签2>"))
-        .command_with("启用标签", cmd_enable_tags, |c| c.aliases(["开启标签"]).permission(PermissionLevel::BotAdmin).description("恢复被标签禁用的表情").usage("启用标签 <标签1,标签2>"))
-        .command_with("禁用表情", cmd_disable_meme, |c| c.aliases(["禁用单个表情"]).permission(PermissionLevel::BotAdmin).description("禁用单个表情").usage("禁用表情 <名称>"))
-        .command_with("启用表情", cmd_enable_meme, |c| c.aliases(["启用单个表情"]).permission(PermissionLevel::BotAdmin).description("恢复单个被禁用的表情").usage("启用表情 <名称>"))
-        .command_with("标签列表", cmd_list_tags, |c| c.aliases(["标签禁用列表"]).description("查看表情标签及禁用状态").usage("标签列表"))
-        .command_with("表情搜索", cmd_search_memes, |c| c.aliases(["meme搜索", "搜索表情", "表情查找", "表情查询"]).description("在 meme-generator 中搜索表情").usage("表情搜索 <关键词>"))
-        .command_with("随机表情", cmd_random_meme, |c| c.aliases(["随机meme", "随机表情包"]).description("按当前图片和文字数量随机挑选表情").usage("随机表情 [文字1|文字2]"))
-        .command_with("表情更新", cmd_refresh_memes, |c| c.aliases(["刷新表情", "meme更新", "重载表情"]).description("刷新 meme-generator 的表情列表").usage("表情更新"))
-        .command_with("图片操作", cmd_image_help, |c| c.aliases(["图片工具"]).description("查看简单图片操作与 GIF 编辑命令").usage("图片操作"))
-        .command_with("水平翻转", cmd_flip_horizontal, |c| c.aliases(["左翻", "右翻"]).description("水平翻转图片").usage("水平翻转"))
-        .command_with("竖直翻转", cmd_flip_vertical, |c| c.aliases(["上翻", "下翻"]).description("竖直翻转图片").usage("竖直翻转"))
-        .command_with("旋转", cmd_rotate_image, |c| c.description("旋转图片，默认 90 度").usage("旋转 [角度]"))
-        .command_with("缩放", cmd_resize_image, |c| c.description("按尺寸或百分比缩放图片").usage("缩放 100x100 / 100x / 50%"))
-        .command_with("裁剪", cmd_crop_image, |c| c.description("按尺寸、比例或边界裁剪图片").usage("裁剪 100x100 / 2:1 / 0,0,100,100"))
-        .command_with("灰度图", cmd_grayscale_image, |c| c.aliases(["黑白", "灰度", "灰度化"]).description("把图片转成灰度图").usage("灰度图"))
-        .command_with("反相", cmd_invert_image, |c| c.aliases(["反色"]).description("反相图片颜色").usage("反相"))
-        .command_with("横向拼接", cmd_merge_horizontal, |c| c.description("把多张图片横向拼接").usage("横向拼接（至少两张图）"))
-        .command_with("纵向拼接", cmd_merge_vertical, |c| c.description("把多张图片纵向拼接").usage("纵向拼接（至少两张图）"))
-        .command_with("gif分解", cmd_gif_split, |c| c.description("把 GIF 拆成多张图片").usage("gif分解"))
-        .command_with("gif合成", cmd_gif_merge, |c| c.description("把多张图片合成 GIF").usage("gif合成 [帧间隔秒]"))
-        .command_with("gif倒放", cmd_gif_reverse, |c| c.aliases(["倒放"]).description("倒放 GIF").usage("gif倒放"))
-        .command_with("gif变速", cmd_gif_change_duration, |c| c.description("调整 GIF 播放速度").usage("gif变速 0.5x / 50% / 20fps / 0.05s"))
+        .command_with("表情用法", cmd_meme_usage, |c| {
+            c.aliases(["meme用法", "制作帮助"])
+                .description("绘制表情包插件帮助图")
+                .usage("表情用法")
+        })
+        .command_with("表情帮助", cmd_meme_help, |c| {
+            c.aliases(["插件帮助", "meme帮助"])
+                .description("绘制表情包插件帮助图")
+                .usage("表情帮助")
+        })
+        .command_with("表情列表", cmd_list_templates, |c| {
+            c.aliases(["表情包列表", "meme列表", "表情包制作"])
+                .description("绘制全部表情总览图")
+                .usage("表情列表")
+        })
+        .command_with("表情详情", cmd_template_detail, |c| {
+            c.aliases(["meme详情", "表情说明", "表情示例", "查看表情"])
+                .description("查看某个表情的参数和默认文字")
+                .usage("表情详情 <关键词>")
+        })
+        .command_with("禁用标签", cmd_disable_tags, |c| {
+            c.aliases(["关闭标签"])
+                .permission(PermissionLevel::BotAdmin)
+                .description("按标签禁用一批表情")
+                .usage("禁用标签 <标签1,标签2>")
+        })
+        .command_with("启用标签", cmd_enable_tags, |c| {
+            c.aliases(["开启标签"])
+                .permission(PermissionLevel::BotAdmin)
+                .description("恢复被标签禁用的表情")
+                .usage("启用标签 <标签1,标签2>")
+        })
+        .command_with("禁用表情", cmd_disable_meme, |c| {
+            c.aliases(["禁用单个表情"])
+                .permission(PermissionLevel::BotAdmin)
+                .description("禁用一个或多个表情")
+                .usage("禁用表情 <名称1,名称2>")
+        })
+        .command_with("启用表情", cmd_enable_meme, |c| {
+            c.aliases(["启用单个表情"])
+                .permission(PermissionLevel::BotAdmin)
+                .description("恢复被单独禁用或被标签禁用的表情")
+                .usage("启用表情 <名称1,名称2>")
+        })
+        .command_with("标签列表", cmd_list_tags, |c| {
+            c.aliases(["标签禁用列表"])
+                .description("查看表情标签及禁用状态")
+                .usage("标签列表")
+        })
+        .command_with("表情搜索", cmd_search_memes, |c| {
+            c.aliases(["meme搜索", "搜索表情", "表情查找", "表情查询"])
+                .description("在 meme-generator 中搜索表情")
+                .usage("表情搜索 <关键词>")
+        })
+        .command_with("随机表情", cmd_random_meme, |c| {
+            c.aliases(["随机meme", "随机表情包"])
+                .description("按当前图片和文字数量随机挑选表情")
+                .usage("随机表情 [文字1|文字2]")
+        })
+        .command_with("表情更新", cmd_refresh_memes, |c| {
+            c.aliases(["刷新表情", "meme更新", "重载表情"])
+                .description("刷新 meme-generator 的表情列表")
+                .usage("表情更新")
+        })
+        .command_with("图片操作", cmd_image_help, |c| {
+            c.aliases(["图片工具"])
+                .description("查看简单图片操作与 GIF 编辑命令")
+                .usage("图片操作")
+        })
+        .command_with("水平翻转", cmd_flip_horizontal, |c| {
+            c.aliases(["左翻", "右翻"])
+                .description("水平翻转图片")
+                .usage("水平翻转")
+        })
+        .command_with("竖直翻转", cmd_flip_vertical, |c| {
+            c.aliases(["上翻", "下翻"])
+                .description("竖直翻转图片")
+                .usage("竖直翻转")
+        })
+        .command_with("旋转", cmd_rotate_image, |c| {
+            c.description("旋转图片，默认 90 度").usage("旋转 [角度]")
+        })
+        .command_with("缩放", cmd_resize_image, |c| {
+            c.description("按尺寸或百分比缩放图片")
+                .usage("缩放 100x100 / 100x / 50%")
+        })
+        .command_with("裁剪", cmd_crop_image, |c| {
+            c.description("按尺寸、比例或边界裁剪图片")
+                .usage("裁剪 100x100 / 2:1 / 0,0,100,100")
+        })
+        .command_with("灰度图", cmd_grayscale_image, |c| {
+            c.aliases(["黑白", "灰度", "灰度化"])
+                .description("把图片转成灰度图")
+                .usage("灰度图")
+        })
+        .command_with("反相", cmd_invert_image, |c| {
+            c.aliases(["反色"])
+                .description("反相图片颜色")
+                .usage("反相")
+        })
+        .command_with("横向拼接", cmd_merge_horizontal, |c| {
+            c.description("把多张图片横向拼接")
+                .usage("横向拼接（至少两张图）")
+        })
+        .command_with("纵向拼接", cmd_merge_vertical, |c| {
+            c.description("把多张图片纵向拼接")
+                .usage("纵向拼接（至少两张图）")
+        })
+        .command_with("gif分解", cmd_gif_split, |c| {
+            c.description("把 GIF 拆成多张图片").usage("gif分解")
+        })
+        .command_with("gif合成", cmd_gif_merge, |c| {
+            c.description("把多张图片合成 GIF")
+                .usage("gif合成 [帧间隔秒]")
+        })
+        .command_with("gif倒放", cmd_gif_reverse, |c| {
+            c.aliases(["倒放"]).description("倒放 GIF").usage("gif倒放")
+        })
+        .command_with("gif变速", cmd_gif_change_duration, |c| {
+            c.description("调整 GIF 播放速度")
+                .usage("gif变速 0.5x / 50% / 20fps / 0.05s")
+        })
 }
 
 /// 运行期生命周期：把旧版 `on_enable/on_event/on_config_changed/on_disable` 挂到已挂载插件上。
@@ -2143,6 +2507,13 @@ impl MountedLifecycle for MemesLifecycle {
         *lock_write(&self.state.infos) = None;
         *lock_write(&self.state.backend) = None;
         Ok(())
+    }
+
+    async fn status_metrics(
+        &self,
+        _request: &PluginStatusRequest,
+    ) -> NuonoResult<Vec<PluginStatusMetric>> {
+        Ok(status_metrics_impl(&self.state))
     }
 
     async fn on_disable(&mut self) -> NuonoResult<()> {
@@ -2188,15 +2559,13 @@ async fn event_impl(state: &MemesState, event: &Event<'_>) -> Result<PluginRespo
         if explicit_prefix {
             let prefix = &config.command_prefix;
             return match render::render_help_png(prefix) {
-                Ok(png) => Ok(reply_current(
-                    event.reply(MessageSegment::image(format!(
-                        "base64://{}",
-                        STANDARD.encode(png)
-                    ))),
-                )),
+                Ok(png) => Ok(event.reply(MessageSegment::image(format!(
+                    "base64://{}",
+                    STANDARD.encode(png)
+                )))),
                 Err(error) => {
                     tracing::warn!(error = %error, "渲染帮助图失败，回退文本");
-                    Ok(reply_current(event.reply_text(HELP)))
+                    Ok(event.reply_text(HELP))
                 }
             };
         }
@@ -2211,25 +2580,15 @@ async fn event_impl(state: &MemesState, event: &Event<'_>) -> Result<PluginRespo
         }
         if let Err(error) = generator::ensure(&state.generator, &context, &config).await {
             tracing::warn!(error = %error, "自动准备 meme-generator 失败");
-            return Ok(reply_current(event.reply_text(format!(
-                "自动准备 meme-generator 失败：{error:#}"
-            ))));
+            return Ok(event.reply_text(format!("自动准备 meme-generator 失败：{error:#}")));
         }
     }
-    let response = handle_make(
-        &bot,
-        event,
-        rest,
-        state,
-        &context,
-        &config,
-        explicit_prefix,
-    )
-    .await?;
+    let response =
+        handle_make(&bot, event, rest, state, &context, &config, explicit_prefix).await?;
     if explicit_prefix && matches!(response, PluginResponse::Continue) {
-        return Ok(reply_current(event.reply_text(format!(
+        return Ok(event.reply_text(format!(
             "没找到表情「{rest}」。发送「表情列表」查看全部表情，或「表情搜索 <词>」查找。"
-        ))));
+        )));
     }
     Ok(response)
 }
@@ -2290,7 +2649,9 @@ mod tests {
     use nuono_plugin::serde_json::json;
     use nuono_plugin_test::{TestBot, TestHost, group_event};
 
-    async fn loaded_plugin(api_url: &str) -> (TestHost, Memes, nuono_plugin_test::MountedTestPlugin) {
+    async fn loaded_plugin(
+        api_url: &str,
+    ) -> (TestHost, Memes, nuono_plugin_test::MountedTestPlugin) {
         let host = TestHost::new().unwrap();
         let plugin = Memes::default();
         let mounted = host
@@ -2362,7 +2723,7 @@ mod tests {
             test.bot(),
             &event,
             args,
-            &plugin.state(),
+            plugin.state(),
             &context,
             &config,
             false,
@@ -2383,7 +2744,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn direct_make_uses_unified_reply_context_for_qq() {
+    async fn direct_make_does_not_quote_the_user_message() {
         let mock = start_mock().await;
         let (_host, plugin, mounted) = loaded_plugin(&mock.base_url).await;
         let test = TestBot::new().in_private(789);
@@ -2403,7 +2764,7 @@ mod tests {
             test.bot(),
             &event,
             "测试 上句",
-            &plugin.state(),
+            plugin.state(),
             &context,
             &config,
             true,
@@ -2418,8 +2779,8 @@ mod tests {
             "789BBEAE7C5853743BEDC07EEFF3B37E"
         );
         assert_eq!(action["params"]["message"][0]["type"], "image");
-        // 引用当前消息交给宿主统一补齐，插件不再写 QQ 官方私有字段。
-        assert_eq!(action["reply_current"], true);
+        // 直接发送，不引用用户消息；QQ 官方的被动回复字段也不由插件手写。
+        assert!(action.get("reply_current").is_none());
         assert!(action["params"].get("message_id").is_none());
         assert!(action["params"].get("event_id").is_none());
         assert!(action["params"].get("qq_target_type").is_none());
@@ -2475,8 +2836,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn image_source_switches_are_respected() {
+    #[tokio::test]
+    async fn image_source_switches_are_respected() {
         let raw = json!({
             "message": [
                 {
@@ -2491,19 +2852,29 @@ mod tests {
             ]
         });
         let event = Event::new(&raw);
-        assert!(inputs::ordered_image_sources(&event, false, false).is_empty());
+        let test = TestBot::new();
+        assert!(
+            inputs::ordered_image_sources(test.bot(), &event, false, false)
+                .await
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(
-            inputs::ordered_image_sources(&event, false, true),
+            inputs::ordered_image_sources(test.bot(), &event, false, true)
+                .await
+                .unwrap(),
             vec!["https://example.invalid/current.png"]
         );
         assert_eq!(
-            inputs::ordered_image_sources(&event, true, false),
+            inputs::ordered_image_sources(test.bot(), &event, true, false)
+                .await
+                .unwrap(),
             vec!["https://example.invalid/quoted.png"]
         );
     }
 
-    #[test]
-    fn reply_image_outranks_current_message_image() {
+    #[tokio::test]
+    async fn reply_image_outranks_current_message_image() {
         let raw = json!({
             "message": [
                 {
@@ -2517,7 +2888,10 @@ mod tests {
             ]
         });
         let event = Event::new(&raw);
-        let sources = inputs::ordered_image_sources(&event, true, true);
+        let test = TestBot::new();
+        let sources = inputs::ordered_image_sources(test.bot(), &event, true, true)
+            .await
+            .unwrap();
         assert_eq!(
             sources,
             vec![
@@ -2561,7 +2935,7 @@ mod tests {
             .read("Lucielle.png")
             .await
             .expect("挂载后应能读取详情图素材");
-        assert_eq!(&*bytes, &LUCIELLE_PNG[..]);
+        assert_eq!(&*bytes, LUCIELLE_PNG);
     }
 
     #[test]
@@ -2644,19 +3018,19 @@ mod tests {
         let (_host, plugin, mounted) = loaded_plugin(&mock.base_url).await;
         let context = plugin.context();
         let config = context.typed_config::<Config>().unwrap();
-        let infos = load_infos(&plugin.state(), &context, &config).await.unwrap();
+        let infos = load_infos(plugin.state(), &context, &config).await.unwrap();
         assert!(infos.iter().any(|info| meme_kind(info) == "纯文字表情"));
         assert!(infos.iter().any(|info| meme_kind(info) == "纯图片表情"));
 
         let mut without_text = config.clone();
         without_text.enable_text_memes = false;
-        let visible = visible_infos(&plugin.state(), infos.as_slice(), &without_text);
+        let visible = visible_infos(plugin.state(), infos.as_slice(), &without_text);
         assert!(!visible.iter().any(|info| info.key == "test"));
         assert!(visible.iter().any(|info| info.key == "needimage"));
 
         let mut without_image = config;
         without_image.enable_image_memes = false;
-        let visible = visible_infos(&plugin.state(), infos.as_slice(), &without_image);
+        let visible = visible_infos(plugin.state(), infos.as_slice(), &without_image);
         assert!(visible.iter().any(|info| info.key == "test"));
         assert!(!visible.iter().any(|info| info.key == "needimage"));
     }
@@ -2702,12 +3076,152 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn disable_and_enable_accept_multiple_tags_and_memes() {
+        let mock = start_mock().await;
+        let (_host, _plugin, mounted) = loaded_plugin(&mock.base_url).await;
+        let test = TestBot::new().in_private(456);
+
+        call_private_with_args(
+            &test,
+            &mounted,
+            "禁用标签",
+            "文字, 图片",
+            "禁用标签 文字, 图片",
+        )
+        .await;
+        let texts = test.sent_texts();
+        assert!(texts.iter().any(|text| {
+            text.contains("已禁用标签") && text.contains("文字") && text.contains("图片")
+        }));
+
+        test.clear();
+        call_private_with_args(
+            &test,
+            &mounted,
+            "启用标签",
+            "文字 图片",
+            "启用标签 文字 图片",
+        )
+        .await;
+        let texts = test.sent_texts();
+        assert!(texts.iter().any(|text| {
+            text.contains("已启用标签") && text.contains("文字") && text.contains("图片")
+        }));
+
+        test.clear();
+        call_private_with_args(
+            &test,
+            &mounted,
+            "禁用表情",
+            "测试, 要图",
+            "禁用表情 测试, 要图",
+        )
+        .await;
+        let texts = test.sent_texts();
+        assert!(texts.iter().any(|text| {
+            text.contains("已禁用表情") && text.contains("测试") && text.contains("要图")
+        }));
+
+        test.clear();
+        call_private_with_args(
+            &test,
+            &mounted,
+            "启用表情",
+            "测试 要图",
+            "启用表情 测试 要图",
+        )
+        .await;
+        let texts = test.sent_texts();
+        assert!(texts.iter().any(|text| {
+            text.contains("已启用表情") && text.contains("测试") && text.contains("要图")
+        }));
+    }
+
+    #[tokio::test]
+    async fn enable_meme_overrides_tag_until_tag_disabled_again() {
+        let mock = start_mock().await;
+        let (_host, plugin, mounted) = loaded_plugin(&mock.base_url).await;
+        let test = TestBot::new().in_private(456);
+
+        call_private_with_args(&test, &mounted, "禁用标签", "文字", "禁用标签 文字").await;
+        assert!(
+            test.sent_texts()
+                .iter()
+                .any(|text| text.contains("已禁用标签"))
+        );
+        let payloads = call_make(&test, &plugin, "测试 上句", "测试 上句").await;
+        assert!(payloads.is_empty());
+
+        test.clear();
+        call_private_with_args(&test, &mounted, "启用表情", "测试", "启用表情 测试").await;
+        assert!(test.sent_texts().iter().any(|text| {
+            text.contains("已启用表情") && text.contains("覆盖标签禁用")
+        }));
+        let payloads = call_make(&test, &plugin, "测试 上句", "测试 上句").await;
+        assert_eq!(payloads.len(), 1, "单独启用后应能制作");
+
+        test.clear();
+        // 标签此前已经禁用；再次禁用必须仍然压过「启用表情」。
+        call_private_with_args(&test, &mounted, "禁用标签", "文字", "禁用标签 文字").await;
+        assert!(test.sent_texts().iter().any(|text| {
+            text.contains("已处于禁用状态") && text.contains("单独启用覆盖")
+        }));
+        let payloads = call_make(&test, &plugin, "测试 上句", "测试 上句").await;
+        assert!(payloads.is_empty(), "再次禁用标签后应重新禁用被放行的表情");
+    }
+
+    #[test]
+    fn usage_stats_roll_yesterday_at_day_boundary() {
+        let mut usage = UsageStats {
+            day: 100,
+            today: 3,
+            ..UsageStats::default()
+        };
+        usage.roll(101);
+        assert_eq!(usage.today, 0);
+        assert_eq!(usage.yesterday, 3);
+
+        usage.today = 2;
+        usage.roll(105);
+        assert_eq!(usage.today, 0);
+        assert_eq!(usage.yesterday, 0, "跨过一整天后不把旧数据当作昨日");
+    }
+
+    #[tokio::test]
+    async fn status_metrics_include_available_and_usage() {
+        let mock = start_mock().await;
+        let (_host, plugin, _mounted) = loaded_plugin(&mock.base_url).await;
+        let context = plugin.context();
+        let config = context.typed_config::<Config>().unwrap();
+        let infos = load_infos(plugin.state(), &context, &config).await.unwrap();
+        assert_eq!(infos.len(), 2);
+
+        let test = TestBot::new().in_private(456);
+        let payloads = call_make(&test, &plugin, "测试 上句", "测试 上句").await;
+        assert_eq!(payloads.len(), 1);
+
+        let metrics = status_metrics_impl(plugin.state());
+        let value = |label: &str| -> String {
+            metrics
+                .iter()
+                .find(|metric| metric.label == label)
+                .map(|metric| metric.value.clone())
+                .unwrap_or_else(|| panic!("缺少指标 {label}"))
+        };
+        assert_eq!(value("可用表情"), "2");
+        assert_eq!(value("今日使用"), "1");
+        assert_eq!(value("昨日使用"), "0");
+    }
+
+    #[tokio::test]
     async fn lists_service_keywords() {
         let mock = start_mock().await;
         let (_host, plugin, mounted) = loaded_plugin(&mock.base_url).await;
         let test = TestBot::new().in_group(123);
         let raw = group_event(123, 456, "表情列表");
-        test.call_command(mounted.mounted(), "表情列表", &raw).await.unwrap();
+        test.call_command(mounted.mounted(), "表情列表", &raw)
+            .await
+            .unwrap();
 
         let images = image_messages(&test);
         assert_eq!(images.len(), 1);
@@ -2715,7 +3229,9 @@ mod tests {
 
         test.clear();
         let raw = group_event(123, 456, "表情帮助");
-        test.call_command(mounted.mounted(), "表情帮助", &raw).await.unwrap();
+        test.call_command(mounted.mounted(), "表情帮助", &raw)
+            .await
+            .unwrap();
         assert_eq!(image_messages(&test).len(), 1);
     }
 
@@ -2896,7 +3412,9 @@ mod tests {
         let (_host, plugin, mounted) = loaded_plugin(&mock.base_url).await;
         let test = TestBot::new().in_group(123);
         let raw = group_event(123, 456, "表情更新");
-        test.call_command(mounted.mounted(), "表情更新", &raw).await.unwrap();
+        test.call_command(mounted.mounted(), "表情更新", &raw)
+            .await
+            .unwrap();
 
         let text = &test.sent_texts()[0];
         assert!(text.contains("表情已更新：2 个"));
@@ -3024,7 +3542,13 @@ mod live_tests {
         };
         let host = TestHost::new().unwrap();
         let plugin = Memes::default();
-        let mounted = host.mount(&plugin, json!({"api_url": "http://127.0.0.1:2244", "auto_install": true})).await.unwrap();
+        let mounted = host
+            .mount(
+                &plugin,
+                json!({"api_url": "http://127.0.0.1:2244", "auto_install": true}),
+            )
+            .await
+            .unwrap();
         let context = mounted.context().clone();
 
         let root = context.data_dir().join("meme-generator");
@@ -3058,12 +3582,17 @@ mod live_tests {
             std::env::var("MEMES_LIVE_URL").unwrap_or_else(|_| "http://127.0.0.1:2233".into());
         let host = TestHost::new().unwrap();
         let plugin = Memes::default();
-        let mounted = host.mount(&plugin, json!({"api_url": api_url})).await.unwrap();
+        let mounted = host
+            .mount(&plugin, json!({"api_url": api_url}))
+            .await
+            .unwrap();
         let context = mounted.context().clone();
         let test = TestBot::new().in_group(123);
 
         let raw = group_event(123, 456, "表情列表");
-        test.call_command(mounted.mounted(), "表情列表", &raw).await.unwrap();
+        test.call_command(mounted.mounted(), "表情列表", &raw)
+            .await
+            .unwrap();
         let list_images = test.sent_messages();
         assert_eq!(list_images.len(), 1);
         assert!(
@@ -3081,7 +3610,7 @@ mod live_tests {
             test.bot(),
             &event,
             "anan_say 插件测试",
-            &plugin.state(),
+            plugin.state(),
             &context,
             &config,
             false,
@@ -3100,15 +3629,17 @@ mod input_tests {
     use super::*;
     use crate::test_support::{sample_png, start_mock};
     use base64::engine::general_purpose::STANDARD;
+    use nuono_plugin::RuntimeBotRoute;
     use nuono_plugin::domain::{
         BotIdentity, ConversationRef, DomainEvent, DomainEventKind, DomainMessage, FileSource,
         IdentityKind, IdentityRef, IdentityScheme, MessageSegment, Platform,
     };
     use nuono_plugin::serde_json::json;
     use nuono_plugin_test::{TestBot, TestHost, group_event};
-    use nuono_plugin::RuntimeBotRoute;
 
-    async fn loaded_plugin(api_url: &str) -> (TestHost, Memes, nuono_plugin_test::MountedTestPlugin) {
+    async fn loaded_plugin(
+        api_url: &str,
+    ) -> (TestHost, Memes, nuono_plugin_test::MountedTestPlugin) {
         let host = TestHost::new().unwrap();
         let plugin = Memes::default();
         let mounted = host
@@ -3190,7 +3721,7 @@ mod input_tests {
             test.bot(),
             &event,
             "要图",
-            &plugin.state(),
+            plugin.state(),
             &context,
             &config,
             false,
@@ -3226,7 +3757,10 @@ mod input_tests {
         let mock = start_mock().await;
         let host = TestHost::new().unwrap();
         let plugin = Memes::default();
-        let mounted = host.mount(&plugin, json!({"api_url": mock.base_url})).await.unwrap();
+        let mounted = host
+            .mount(&plugin, json!({"api_url": mock.base_url}))
+            .await
+            .unwrap();
         let context = mounted.context().clone();
         let bytes =
             inputs::download_image_direct(&context, &format!("{}/image/result", mock.base_url))
@@ -3262,6 +3796,21 @@ mod input_tests {
             .find(|action| action["action"] == "read_user_avatar")
             .expect("avatar request");
         assert_eq!(avatar["params"]["identity"]["value"], "789");
+    }
+
+    #[test]
+    fn bot_mention_is_not_treated_as_an_avatar() {
+        let (raw, domain) = onebot_domain(
+            vec![
+                MessageSegment::text("表情 要图"),
+                MessageSegment::At {
+                    user_id: "10000".to_string(),
+                },
+            ],
+            "表情 要图",
+        );
+        let event = Event::with_domain(&raw, Some(&domain));
+        assert!(inputs::mentioned_identities(&event).is_empty());
     }
 
     #[tokio::test]
@@ -3317,12 +3866,97 @@ mod input_tests {
         let images = run_meme(&test, &plugin, &raw, &domain).await;
         assert_eq!(images.len(), 1);
         assert!(images[0].contains("base64://iVBORw0KGgo"), "{}", images[0]);
-        // 只读统一消息体的引用快照，不再反查历史消息。
+        // 快照自带图片时不需要额外反查。
         assert!(
             !test
                 .actions()
                 .iter()
                 .any(|action| action["action"] == "get_message")
+        );
+    }
+
+    #[tokio::test]
+    async fn quoted_bot_image_is_fetched_when_snapshot_has_no_images() {
+        let mock = start_mock().await;
+        let (_host, plugin, _mounted) = loaded_plugin(&mock.base_url).await;
+        let mut test = connected_test();
+        test.push_reply(json!({
+            "message_id": 2,
+            "message": [
+                {"type": "image", "data": {"file": format!("base64://{}", STANDARD.encode(sample_png()))}}
+            ],
+            "sender": {"user_id": 10000, "nickname": "bot"}
+        }));
+        let (raw, domain) = onebot_domain(
+            vec![
+                MessageSegment::Reply {
+                    message_id: "2".to_string(),
+                    text: None,
+                    sender_id: Some("10000".to_string()),
+                    images: Vec::new(),
+                },
+                MessageSegment::text("表情 要图"),
+            ],
+            "表情 要图",
+        );
+
+        let images = run_meme(&test, &plugin, &raw, &domain).await;
+        assert_eq!(images.len(), 1);
+        assert!(images[0].contains("base64://iVBORw0KGgo"), "{}", images[0]);
+        assert!(
+            test.actions()
+                .iter()
+                .any(|action| action["action"] == "get_message"),
+            "快照没有图片时应当反查被引用消息"
+        );
+        assert!(
+            mock.requests()
+                .iter()
+                .any(|request| request.path == "/memes/needimage")
+        );
+    }
+
+    #[tokio::test]
+    async fn image_operation_uses_quoted_bot_image() {
+        let mock = start_mock().await;
+        let (_host, _plugin, mounted) = loaded_plugin(&mock.base_url).await;
+        let mut test = connected_test();
+        test.push_reply(json!({
+            "message_id": 2,
+            "message": [
+                {"type": "image", "data": {"file": format!("base64://{}", STANDARD.encode(sample_png()))}}
+            ],
+            "sender": {"user_id": 10000, "nickname": "bot"}
+        }));
+        let (raw, domain) = onebot_domain(
+            vec![
+                MessageSegment::Reply {
+                    message_id: "2".to_string(),
+                    text: None,
+                    sender_id: Some("10000".to_string()),
+                    images: Vec::new(),
+                },
+                MessageSegment::text("水平翻转"),
+            ],
+            "水平翻转",
+        );
+        let event = Event::with_domain(&raw, Some(&domain));
+        let data = MatchData::new("水平翻转".into()).with_args("".into());
+        test.call_command_with(mounted.mounted(), "水平翻转", &event, data)
+            .await
+            .unwrap();
+
+        assert!(
+            test.actions()
+                .iter()
+                .any(|action| action["action"] == "get_message"),
+            "图片操作应优先读取引用消息里的图片"
+        );
+        assert_eq!(test.sent_messages().len(), 1);
+        assert!(
+            mock.requests()
+                .iter()
+                .any(|request| request.path == "/tools/image_operations/flip_horizontal")
         );
     }
 }
