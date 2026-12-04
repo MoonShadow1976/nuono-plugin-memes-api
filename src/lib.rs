@@ -18,7 +18,7 @@ use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
-use nuono_plugin::domain::IdentityRef;
+use nuono_plugin::domain::{DomainEventKind, IdentityRef};
 use nuono_plugin::prelude::*;
 use nuono_plugin::serde_json::json;
 use nuono_plugin::tracing;
@@ -121,7 +121,7 @@ const RESERVED_COMMANDS: &[&str] = &[
 ];
 
 const PLUGIN_ID: &str = "nuono-plugin-memes-api";
-const PLUGIN_VERSION: &str = "1.6.6";
+const PLUGIN_VERSION: &str = "1.6.7";
 
 struct MemesState {
     context: PluginContext,
@@ -2290,13 +2290,18 @@ fn command_boundary(rest: &str) -> bool {
     })
 }
 
-/// 剥离直接制作路径上的句首 `[...]` 占位，例如 `[图片]对称`、`[回复]对称`。
+/// 剥离直接制作路径上的句首 `[...]` 占位和真实 @ 提及，例如
+/// `[图片]对称`、`[回复]@1550187139 对称`。
 ///
 /// 命令匹配由宿主负责；这里再处理一次，保证没有走宿主命令路由的直接关键词也能命中。
-fn strip_leading_placeholders(mut text: &str) -> &str {
+/// 只剥离消息段里真实存在的 at，手打的 `@ID` 纯文本不受影响。
+fn strip_leading_placeholders<'a>(event: &Event<'_>, mut text: &'a str) -> &'a str {
+    let mentioned = mentioned_ids(event);
     loop {
         let trimmed = text.trim_start();
-        let next = strip_leading_placeholder(trimmed);
+        let next = strip_leading_placeholder(trimmed)
+            .or_else(|| strip_leading_at_mention(trimmed, &mentioned))
+            .or_else(|| strip_leading_angle_mention(trimmed, &mentioned));
         match next {
             Some(rest) => text = rest,
             None => return trimmed,
@@ -2308,6 +2313,65 @@ fn strip_leading_placeholder(text: &str) -> Option<&str> {
     let rest = text.strip_prefix('[')?;
     let end = rest.find(']')?;
     Some(&rest[end + 1..])
+}
+
+/// 提取消息段里真实 @ 到的用户 ID，不依赖发送者身份。
+fn mentioned_ids(event: &Event<'_>) -> Vec<String> {
+    let mut ids = Vec::new();
+    let mut push = |id: String| {
+        if !id.is_empty() && !ids.contains(&id) {
+            ids.push(id);
+        }
+    };
+    if let Some(domain) = event.domain_event()
+        && let DomainEventKind::Message(message) = &domain.kind
+    {
+        for segment in &message.segments {
+            if let nuono_plugin::domain::MessageSegment::At { user_id } = segment {
+                push(user_id.clone());
+            }
+        }
+    }
+    if let Some(segments) = event.message().and_then(Value::as_array) {
+        for segment in segments {
+            let kind = segment.get("type").and_then(Value::as_str);
+            if !matches!(kind, Some("at") | Some("mention")) {
+                continue;
+            }
+            let data = segment.get("data");
+            if let Some(id) = data
+                .and_then(|data| data.get("qq").or_else(|| data.get("user_id")))
+                .and_then(|value| match value {
+                    Value::String(value) => Some(value.clone()),
+                    Value::Number(value) => Some(value.to_string()),
+                    _ => None,
+                })
+            {
+                push(id);
+            }
+        }
+    }
+    ids
+}
+
+fn strip_leading_at_mention<'a>(text: &'a str, mentioned: &[String]) -> Option<&'a str> {
+    let rest = text.strip_prefix('@')?;
+    let end = rest.find(char::is_whitespace)?;
+    mentioned
+        .iter()
+        .any(|id| id == &rest[..end])
+        .then(|| &rest[end..])
+}
+
+fn strip_leading_angle_mention<'a>(text: &'a str, mentioned: &[String]) -> Option<&'a str> {
+    let rest = text.strip_prefix("<@")?;
+    let end = rest.find('>')?;
+    let raw_target = &rest[..end];
+    let target = raw_target.strip_prefix('!').unwrap_or(raw_target);
+    mentioned
+        .iter()
+        .any(|id| id == target)
+        .then(|| &rest[end + 1..])
 }
 
 fn strip_command_prefix<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
@@ -2669,7 +2733,7 @@ async fn enable_impl(state: &Arc<MemesState>) -> Result<()> {
 async fn event_impl(state: &MemesState, event: &Event<'_>) -> Result<PluginResponse> {
     let context = state.context.clone();
     let config = context.typed_config::<Config>()?;
-    let text = strip_leading_placeholders(event.command_text());
+    let text = strip_leading_placeholders(event, event.command_text());
     if text.is_empty() || is_reserved_command(text) {
         return Ok(PluginResponse::Continue);
     }
@@ -3342,6 +3406,8 @@ mod tests {
 
     #[test]
     fn strips_leading_media_and_reply_placeholders() {
+        let empty = json!({});
+        let empty_event = Event::new(&empty);
         for (raw, expected) in [
             ("[图片]对称", "对称"),
             ("[图片] 对称", "对称"),
@@ -3353,9 +3419,42 @@ mod tests {
             ("[自定义占位]对称", "对称"),
             ("[a][b]对称", "对称"),
         ] {
-            assert_eq!(strip_leading_placeholders(raw), expected, "{raw}");
+            assert_eq!(
+                strip_leading_placeholders(&empty_event, raw),
+                expected,
+                "{raw}"
+            );
         }
-        assert_eq!(strip_leading_placeholders("普通文字"), "普通文字");
+        assert_eq!(
+            strip_leading_placeholders(&empty_event, "普通文字"),
+            "普通文字"
+        );
+
+        let at_raw = json!({
+            "raw_message": "@1550187139 对称",
+            "message": [
+                {"type": "at", "data": {"qq": "1550187139"}},
+                {"type": "text", "data": {"text": " 对称"}}
+            ]
+        });
+        let at_event = Event::new(&at_raw);
+        for raw in [
+            "@1550187139 对称",
+            "[回复]@1550187139 对称",
+            "<@1550187139> 对称",
+        ] {
+            assert_eq!(strip_leading_placeholders(&at_event, raw), "对称", "{raw}");
+        }
+
+        let spoofed = json!({
+            "raw_message": "@1550187139 对称",
+            "message": [{"type": "text", "data": {"text": "@1550187139 对称"}}]
+        });
+        assert_eq!(
+            strip_leading_placeholders(&Event::new(&spoofed), "@1550187139 对称"),
+            "@1550187139 对称",
+            "手打 @ID 不是真实 at 时不应剥离"
+        );
     }
 
     #[test]
