@@ -121,7 +121,7 @@ const RESERVED_COMMANDS: &[&str] = &[
 ];
 
 const PLUGIN_ID: &str = "nuono-plugin-memes-api";
-const PLUGIN_VERSION: &str = "1.6.5";
+const PLUGIN_VERSION: &str = "1.6.6";
 
 struct MemesState {
     context: PluginContext,
@@ -1976,7 +1976,7 @@ async fn prepare_meme(
 ) -> Result<MemeOutcome> {
     let MemeInput {
         texts,
-        mut sources,
+        sources,
         avatars,
         options,
     } = input;
@@ -1986,7 +1986,8 @@ async fn prepare_meme(
     };
 
     let max_images = info.params.max_images;
-    sources.truncate(max_images);
+    // 先读取全部候选源，单张失败会跳过，最后再按模板上限截断；
+    // 否则第一张引用图 404 时，后面的当前消息图片会在读取前就被裁掉。
     let mut images = match inputs::read_images(bot, event, context, &sources).await {
         Ok(images) => images,
         Err(message) => return Ok(MemeOutcome::Text(message)),
@@ -4079,6 +4080,44 @@ mod input_tests {
             .unwrap();
         assert_eq!(images.len(), 1, "404 的图片应被跳过，继续读取下一张");
         assert_eq!(images[0].data, sample_png());
+    }
+
+    #[tokio::test]
+    async fn reply_image_404_falls_through_to_current_image() {
+        let mock = start_mock().await;
+        let (_host, plugin, _mounted) = loaded_plugin(&mock.base_url).await;
+        let test = connected_test();
+        let (raw, domain) = onebot_domain(
+            vec![
+                MessageSegment::Reply {
+                    message_id: "2".to_string(),
+                    text: None,
+                    sender_id: None,
+                    images: vec![FileSource::from_wire(format!(
+                        "{}/missing-reply.png",
+                        mock.base_url
+                    ))],
+                },
+                MessageSegment::Image {
+                    source: FileSource::from_wire(format!(
+                        "base64://{}",
+                        STANDARD.encode(sample_png())
+                    )),
+                    id: None,
+                },
+                MessageSegment::text("表情 要图"),
+            ],
+            "表情 要图",
+        );
+
+        let images = run_meme(&test, &plugin, &raw, &domain).await;
+        assert_eq!(images.len(), 1);
+        assert!(images[0].contains("base64://iVBORw0KGgo"), "{}", images[0]);
+        assert!(
+            mock.requests()
+                .iter()
+                .any(|request| request.path == "/memes/needimage")
+        );
     }
 
     #[tokio::test]
