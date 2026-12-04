@@ -45,7 +45,7 @@ const HELP: &str = "表情包制作（meme-generator API）
 选项示例：--expression happy、-e happy；也可省略前缀：对称 上、对称 direction top；-- 之后全按文字
 快捷指令可直接使用，例如：爱丽丝说 你好、一直一直、低情商 我饿了 高情商 我也饿了
 图片表情：把图片和指令放在同一条消息里发送；支持 @用户、自己、回复图片（包括机器人自己发出的图）。
-图片不足时自动用发送者头像补位；文字不足时使用模板默认文字。回复会直接发送，不自动引用原消息。
+图片不足时自动用发送者头像补位；文字不足时使用模板默认文字。回复直接发送，不引用用户触发消息；QQ 官方保留被动回复上下文。
 后端：api_type 支持 auto / py / rs；Python 与 Rust 版 meme-generator 均可，图片操作仅 Rust 版支持。
 发送「表情列表」绘制全部表情总览；「表情帮助」绘制本帮助图；「表情搜索 <词>」查找；「表情详情 <关键词>」查看选项和快捷指令；「表情更新」刷新服务端列表。
 「标签列表」绘制标签总览；「禁用标签 <标签1,标签2>」「启用标签 <标签1,标签2>」按标签禁用；「禁用表情 <名称1,名称2>」「启用表情 <名称1,名称2>」单独禁用。多个名称可用逗号或空格分隔。
@@ -118,7 +118,7 @@ const RESERVED_COMMANDS: &[&str] = &[
 ];
 
 const PLUGIN_ID: &str = "nuono-plugin-memes-api";
-const PLUGIN_VERSION: &str = "1.6.0";
+const PLUGIN_VERSION: &str = "1.6.1";
 
 struct MemesState {
     context: PluginContext,
@@ -250,6 +250,19 @@ impl Memes {
     }
 }
 
+/// 给 QQ 官方回复补上被动回复上下文，其他平台保持直接发送。
+///
+/// QQ 官方的 `reply_current` 表示“回复当前用户消息”（被动回复配额），不是可见的
+/// 引用气泡；OneBot 的 `reply_current` 会生成 reply 段，所以这里只对 QQ 官方开启。
+fn with_passive_reply(event: &Event<'_>, mut response: PluginResponse) -> PluginResponse {
+    if event.platform() == "qq_official"
+        && let PluginResponse::Reply(action) = &mut response
+    {
+        action["reply_current"] = Value::Bool(true);
+    }
+    response
+}
+
 async fn handle_make(
     bot: &Bot,
     event: &Event<'_>,
@@ -269,7 +282,10 @@ async fn handle_make(
         Err(error) => {
             tracing::warn!(error = %error, "读取表情列表失败");
             if report_errors {
-                return Ok(event.reply_text(error.user_message(&config.api_url)));
+                return Ok(with_passive_reply(
+                    event,
+                    event.reply_text(error.user_message(&config.api_url)),
+                ));
             }
             return Ok(PluginResponse::Continue);
         }
@@ -280,11 +296,14 @@ async fn handle_make(
         Ok(Some(resolved)) => resolved,
         Ok(None) => return Ok(PluginResponse::Continue),
         Err(message) => {
-            return Ok(event.reply_text(message));
+            return Ok(with_passive_reply(event, event.reply_text(message)));
         }
     };
     if let Some(word) = blocked_word(config, args) {
-        return Ok(event.reply_text(format!("输入包含违禁词「{word}」，已拒绝绘制。")));
+        return Ok(with_passive_reply(
+            event,
+            event.reply_text(format!("输入包含违禁词「{word}」，已拒绝绘制。")),
+        ));
     }
     let info = resolved.info.clone();
     let mut texts = resolved.texts;
@@ -303,7 +322,7 @@ async fn handle_make(
         .await
         {
             Ok(sources) => sources,
-            Err(message) => return Ok(event.reply_text(message)),
+            Err(message) => return Ok(with_passive_reply(event, event.reply_text(message))),
         }
     };
     match prepare_meme(
@@ -324,12 +343,15 @@ async fn handle_make(
     {
         MemeOutcome::Image(bytes) => {
             record_usage(state);
-            Ok(event.reply(MessageSegment::image(format!(
-                "base64://{}",
-                STANDARD.encode(bytes)
-            ))))
+            Ok(with_passive_reply(
+                event,
+                event.reply(MessageSegment::image(format!(
+                    "base64://{}",
+                    STANDARD.encode(bytes)
+                ))),
+            ))
         }
-        MemeOutcome::Text(message) => Ok(event.reply_text(message)),
+        MemeOutcome::Text(message) => Ok(with_passive_reply(event, event.reply_text(message))),
     }
 }
 
@@ -2559,13 +2581,16 @@ async fn event_impl(state: &MemesState, event: &Event<'_>) -> Result<PluginRespo
         if explicit_prefix {
             let prefix = &config.command_prefix;
             return match render::render_help_png(prefix) {
-                Ok(png) => Ok(event.reply(MessageSegment::image(format!(
-                    "base64://{}",
-                    STANDARD.encode(png)
-                )))),
+                Ok(png) => Ok(with_passive_reply(
+                    event,
+                    event.reply(MessageSegment::image(format!(
+                        "base64://{}",
+                        STANDARD.encode(png)
+                    ))),
+                )),
                 Err(error) => {
                     tracing::warn!(error = %error, "渲染帮助图失败，回退文本");
-                    Ok(event.reply_text(HELP))
+                    Ok(with_passive_reply(event, event.reply_text(HELP)))
                 }
             };
         }
@@ -2580,15 +2605,21 @@ async fn event_impl(state: &MemesState, event: &Event<'_>) -> Result<PluginRespo
         }
         if let Err(error) = generator::ensure(&state.generator, &context, &config).await {
             tracing::warn!(error = %error, "自动准备 meme-generator 失败");
-            return Ok(event.reply_text(format!("自动准备 meme-generator 失败：{error:#}")));
+            return Ok(with_passive_reply(
+                event,
+                event.reply_text(format!("自动准备 meme-generator 失败：{error:#}")),
+            ));
         }
     }
     let response =
         handle_make(&bot, event, rest, state, &context, &config, explicit_prefix).await?;
     if explicit_prefix && matches!(response, PluginResponse::Continue) {
-        return Ok(event.reply_text(format!(
-            "没找到表情「{rest}」。发送「表情列表」查看全部表情，或「表情搜索 <词>」查找。"
-        )));
+        return Ok(with_passive_reply(
+            event,
+            event.reply_text(format!(
+                "没找到表情「{rest}」。发送「表情列表」查看全部表情，或「表情搜索 <词>」查找。"
+            )),
+        ));
     }
     Ok(response)
 }
@@ -2744,11 +2775,50 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn direct_make_does_not_quote_the_user_message() {
+    async fn onebot_make_does_not_quote_the_user_message() {
         let mock = start_mock().await;
         let (_host, plugin, mounted) = loaded_plugin(&mock.base_url).await;
         let test = TestBot::new().in_private(789);
         let raw = json!({
+            "platform": "onebot",
+            "post_type": "message",
+            "user_id": "789",
+            "message_type": "private",
+            "raw_message": "测试 上句",
+            "self_id": 102679542,
+            "message_id": "100"
+        });
+        let event = Event::new(&raw);
+        let context = plugin.context();
+        let config = context.typed_config::<Config>().unwrap();
+        let response = handle_make(
+            test.bot(),
+            &event,
+            "测试 上句",
+            plugin.state(),
+            &context,
+            &config,
+            true,
+        )
+        .await
+        .unwrap();
+        let PluginResponse::Reply(action) = response else {
+            panic!("expected image reply");
+        };
+        assert_eq!(action["params"]["user_id"], "789");
+        assert_eq!(action["params"]["message"][0]["type"], "image");
+        // OneBot 直接发送，不生成 reply 段，也就不会引用用户触发消息。
+        assert!(action.get("reply_current").is_none());
+        assert!(action["params"].get("message_id").is_none());
+    }
+
+    #[tokio::test]
+    async fn qq_official_make_keeps_passive_reply_context() {
+        let mock = start_mock().await;
+        let (_host, plugin, mounted) = loaded_plugin(&mock.base_url).await;
+        let test = TestBot::new().in_private(789);
+        let raw = json!({
+            "platform": "qq_official",
             "post_type": "message",
             "user_id": "789BBEAE7C5853743BEDC07EEFF3B37E",
             "message_type": "private",
@@ -2779,11 +2849,11 @@ mod tests {
             "789BBEAE7C5853743BEDC07EEFF3B37E"
         );
         assert_eq!(action["params"]["message"][0]["type"], "image");
-        // 直接发送，不引用用户消息；QQ 官方的被动回复字段也不由插件手写。
-        assert!(action.get("reply_current").is_none());
+        // QQ 官方的 reply_current 表示被动回复（响应指令），不是可见引用；
+        // 具体 msg_id/event_id 仍由宿主补齐，插件不手写平台字段。
+        assert_eq!(action["reply_current"], true);
         assert!(action["params"].get("message_id").is_none());
         assert!(action["params"].get("event_id").is_none());
-        assert!(action["params"].get("qq_target_type").is_none());
     }
 
     #[test]

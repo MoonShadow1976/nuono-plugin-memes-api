@@ -172,7 +172,8 @@ Nuono 表情包制作插件，对接 meme-generator 的 HTTP API，支持 Python
 - 缓存保存在内存中，重启宿主后重新拉取；修改配置会清空后端和表情缓存。
 - 标签禁用状态持久化在插件数据目录。
 - QQ 官方私聊图片回复使用字符串 openid 目标，避免 `/v2/users/0/files`。
-- 回复直接发送，不自动引用用户消息；插件不设置 `reply_current`，也不手写 `msg_id`、`event_id` 或 `qq_target_type`。
+- 回复直接发送，不引用用户触发消息；OneBot 等平台不设置 `reply_current`，因此不会生成可见的引用段。
+- QQ 官方的 `reply_current` 表示被动回复（响应本次指令、消耗被动配额），不会显示为引用气泡；插件只为 QQ 官方设置它，`msg_id`、`event_id` 仍由宿主补齐，不手写平台字段。
 
 ## 测试
 
