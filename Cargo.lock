@@ -2357,7 +2357,7 @@ dependencies = [
 
 [[package]]
 name = "nuono-plugin-memes-api"
-version = "1.6.2"
+version = "1.6.3"
 dependencies = [
  "ab_glyph",
  "anyhow",

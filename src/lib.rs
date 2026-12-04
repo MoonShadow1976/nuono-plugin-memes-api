@@ -121,7 +121,7 @@ const RESERVED_COMMANDS: &[&str] = &[
 ];
 
 const PLUGIN_ID: &str = "nuono-plugin-memes-api";
-const PLUGIN_VERSION: &str = "1.6.2";
+const PLUGIN_VERSION: &str = "1.6.3";
 
 struct MemesState {
     context: PluginContext,
@@ -2289,6 +2289,51 @@ fn command_boundary(rest: &str) -> bool {
     })
 }
 
+/// 剥离直接制作路径上的句首引用/媒体占位，例如 `[图片]对称`、`[回复]对称`。
+///
+/// 命令匹配由宿主负责；这里再处理一次，保证没有走宿主命令路由的直接关键词也能命中。
+fn strip_leading_placeholders(mut text: &str) -> &str {
+    loop {
+        let trimmed = text.trim_start();
+        let next = strip_leading_placeholder(trimmed);
+        match next {
+            Some(rest) => text = rest,
+            None => return trimmed,
+        }
+    }
+}
+
+fn strip_leading_placeholder(text: &str) -> Option<&str> {
+    if let Some(rest) = text.strip_prefix("[回复]") {
+        return Some(rest);
+    }
+    if let Some(rest) = text.strip_prefix("[回复:") {
+        return rest.find(']').map(|end| &rest[end + 1..]);
+    }
+    if let Some(head) = text.get(..9)
+        && head.eq_ignore_ascii_case("[CQ:reply")
+    {
+        let rest = &text[9..];
+        return rest.find(']').map(|end| &rest[end + 1..]);
+    }
+    for marker in [
+        "[图片]",
+        "[语音]",
+        "[视频]",
+        "[转发消息]",
+        "[模板 Markdown]",
+        "[未知消息]",
+    ] {
+        if let Some(rest) = text.strip_prefix(marker) {
+            return Some(rest);
+        }
+    }
+    if let Some(rest) = text.strip_prefix("[文件:") {
+        return rest.find(']').map(|end| &rest[end + 1..]);
+    }
+    None
+}
+
 fn strip_command_prefix<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
     let prefix = prefix.trim();
     if prefix.is_empty() {
@@ -2648,7 +2693,7 @@ async fn enable_impl(state: &Arc<MemesState>) -> Result<()> {
 async fn event_impl(state: &MemesState, event: &Event<'_>) -> Result<PluginResponse> {
     let context = state.context.clone();
     let config = context.typed_config::<Config>()?;
-    let text = event.command_text().trim();
+    let text = strip_leading_placeholders(event.command_text());
     if text.is_empty() || is_reserved_command(text) {
         return Ok(PluginResponse::Continue);
     }
@@ -3317,6 +3362,22 @@ mod tests {
         }));
         let payloads = call_make(&test, &plugin, "测试 上句", "测试 上句").await;
         assert!(payloads.is_empty(), "再次禁用标签后应重新禁用被放行的表情");
+    }
+
+    #[test]
+    fn strips_leading_media_and_reply_placeholders() {
+        for (raw, expected) in [
+            ("[图片]对称", "对称"),
+            ("[图片] 对称", "对称"),
+            ("[回复]对称", "对称"),
+            ("[回复:-1717396214]对称", "对称"),
+            ("[CQ:reply,id=-1]对称", "对称"),
+            ("[文件:图片.png]对称", "对称"),
+            ("[图片][回复]对称", "对称"),
+        ] {
+            assert_eq!(strip_leading_placeholders(raw), expected, "{raw}");
+        }
+        assert_eq!(strip_leading_placeholders("普通文字"), "普通文字");
     }
 
     #[test]
