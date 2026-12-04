@@ -121,7 +121,7 @@ const RESERVED_COMMANDS: &[&str] = &[
 ];
 
 const PLUGIN_ID: &str = "nuono-plugin-memes-api";
-const PLUGIN_VERSION: &str = "1.6.3";
+const PLUGIN_VERSION: &str = "1.6.4";
 
 struct MemesState {
     context: PluginContext,
@@ -2289,7 +2289,7 @@ fn command_boundary(rest: &str) -> bool {
     })
 }
 
-/// 剥离直接制作路径上的句首引用/媒体占位，例如 `[图片]对称`、`[回复]对称`。
+/// 剥离直接制作路径上的句首 `[...]` 占位，例如 `[图片]对称`、`[回复]对称`。
 ///
 /// 命令匹配由宿主负责；这里再处理一次，保证没有走宿主命令路由的直接关键词也能命中。
 fn strip_leading_placeholders(mut text: &str) -> &str {
@@ -2304,34 +2304,9 @@ fn strip_leading_placeholders(mut text: &str) -> &str {
 }
 
 fn strip_leading_placeholder(text: &str) -> Option<&str> {
-    if let Some(rest) = text.strip_prefix("[回复]") {
-        return Some(rest);
-    }
-    if let Some(rest) = text.strip_prefix("[回复:") {
-        return rest.find(']').map(|end| &rest[end + 1..]);
-    }
-    if let Some(head) = text.get(..9)
-        && head.eq_ignore_ascii_case("[CQ:reply")
-    {
-        let rest = &text[9..];
-        return rest.find(']').map(|end| &rest[end + 1..]);
-    }
-    for marker in [
-        "[图片]",
-        "[语音]",
-        "[视频]",
-        "[转发消息]",
-        "[模板 Markdown]",
-        "[未知消息]",
-    ] {
-        if let Some(rest) = text.strip_prefix(marker) {
-            return Some(rest);
-        }
-    }
-    if let Some(rest) = text.strip_prefix("[文件:") {
-        return rest.find(']').map(|end| &rest[end + 1..]);
-    }
-    None
+    let rest = text.strip_prefix('[')?;
+    let end = rest.find(']')?;
+    Some(&rest[end + 1..])
 }
 
 fn strip_command_prefix<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
@@ -3374,6 +3349,8 @@ mod tests {
             ("[CQ:reply,id=-1]对称", "对称"),
             ("[文件:图片.png]对称", "对称"),
             ("[图片][回复]对称", "对称"),
+            ("[自定义占位]对称", "对称"),
+            ("[a][b]对称", "对称"),
         ] {
             assert_eq!(strip_leading_placeholders(raw), expected, "{raw}");
         }
