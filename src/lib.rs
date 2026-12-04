@@ -121,7 +121,7 @@ const RESERVED_COMMANDS: &[&str] = &[
 ];
 
 const PLUGIN_ID: &str = "nuono-plugin-memes-api";
-const PLUGIN_VERSION: &str = "1.6.8";
+const PLUGIN_VERSION: &str = "1.6.9";
 
 struct MemesState {
     context: PluginContext,
@@ -2728,11 +2728,118 @@ async fn enable_impl(state: &Arc<MemesState>) -> Result<()> {
     Ok(())
 }
 
+fn split_command_text(text: &str) -> (&str, &str) {
+    let text = text.trim();
+    match text
+        .char_indices()
+        .find(|(_, character)| character.is_whitespace())
+    {
+        Some((index, _)) => (&text[..index], text[index..].trim()),
+        None => (text, ""),
+    }
+}
+
+fn command_matches(command: &str, aliases: &[&str]) -> bool {
+    aliases
+        .iter()
+        .any(|alias| command.eq_ignore_ascii_case(alias))
+}
+
+/// 旧宿主未剥离前缀时，插件接管非管理类注册命令。
+///
+/// 只在“原文与剥离后的文本不同”时调用，避免新宿主正常命令匹配后重复执行。
+async fn handle_prefixed_command(
+    bot: &Bot,
+    event: &Event<'_>,
+    text: &str,
+    state: &MemesState,
+) -> Result<Option<PluginResponse>> {
+    let (command, args) = split_command_text(text);
+    let data = || MatchData::new(command.to_string()).with_args(args.to_string());
+    let handled: Result<bool> = SEND_CONTEXT
+        .scope(send_context(event), async {
+            if command_matches(command, &["表情用法", "meme用法", "制作帮助"]) {
+                meme_usage(bot, event, data(), state).await?;
+            } else if command_matches(command, &["表情帮助", "插件帮助", "meme帮助"]) {
+                meme_help(bot, event, data(), state).await?;
+            } else if command_matches(
+                command,
+                &["表情列表", "表情包列表", "meme列表", "表情包制作"],
+            ) {
+                list_templates(bot, event, data(), state).await?;
+            } else if command_matches(
+                command,
+                &["表情详情", "meme详情", "表情说明", "表情示例", "查看表情"],
+            ) {
+                template_detail(bot, event, data(), state).await?;
+            } else if command_matches(command, &["标签列表", "标签禁用列表"]) {
+                list_tags(bot, event, data(), state).await?;
+            } else if command_matches(
+                command,
+                &["表情搜索", "meme搜索", "搜索表情", "表情查找", "表情查询"],
+            ) {
+                search_memes(bot, event, data(), state).await?;
+            } else if command_matches(command, &["随机表情", "随机meme", "随机表情包"]) {
+                random_meme(bot, event, data(), state).await?;
+            } else if command_matches(command, &["表情更新", "刷新表情", "meme更新", "重载表情"])
+            {
+                refresh_memes(bot, event, data(), state).await?;
+            } else if command_matches(command, &["图片操作", "图片工具"]) {
+                image_help(bot, event, data(), state).await?;
+            } else if command_matches(command, &["水平翻转", "左翻", "右翻"]) {
+                flip_horizontal(bot, event, data(), state).await?;
+            } else if command_matches(command, &["竖直翻转", "上翻", "下翻"]) {
+                flip_vertical(bot, event, data(), state).await?;
+            } else if command_matches(command, &["旋转"]) {
+                rotate_image(bot, event, data(), state).await?;
+            } else if command_matches(command, &["缩放"]) {
+                resize_image(bot, event, data(), state).await?;
+            } else if command_matches(command, &["裁剪"]) {
+                crop_image(bot, event, data(), state).await?;
+            } else if command_matches(command, &["灰度", "灰度化", "灰度图", "黑白"]) {
+                grayscale_image(bot, event, data(), state).await?;
+            } else if command_matches(command, &["反相", "反色"]) {
+                invert_image(bot, event, data(), state).await?;
+            } else if command_matches(command, &["横向拼接"]) {
+                merge_horizontal(bot, event, data(), state).await?;
+            } else if command_matches(command, &["纵向拼接"]) {
+                merge_vertical(bot, event, data(), state).await?;
+            } else if command_matches(command, &["gif分解"]) {
+                gif_split(bot, event, data(), state).await?;
+            } else if command_matches(command, &["gif合成"]) {
+                gif_merge(bot, event, data(), state).await?;
+            } else if command_matches(command, &["gif倒放", "倒放"]) {
+                gif_reverse(bot, event, data(), state).await?;
+            } else if command_matches(command, &["gif变速"]) {
+                gif_change_duration(bot, event, data(), state).await?;
+            } else {
+                return Ok(false);
+            }
+            Ok(true)
+        })
+        .await;
+    Ok(handled?.then_some(PluginResponse::Stop))
+}
+
 async fn event_impl(state: &MemesState, event: &Event<'_>) -> Result<PluginResponse> {
     let context = state.context.clone();
     let config = context.typed_config::<Config>()?;
-    let text = strip_leading_placeholders(event, event.command_text());
-    if text.is_empty() || is_reserved_command(text) {
+    let raw_text = event.command_text();
+    let text = strip_leading_placeholders(event, raw_text);
+    if text.is_empty() {
+        return Ok(PluginResponse::Continue);
+    }
+    let Some(bot) = context.bot().cloned() else {
+        return Ok(PluginResponse::Continue);
+    };
+    // 旧宿主不会先剥离 [..]/@ 前缀，导致注册命令匹配失败。
+    // 插件在文本确实被前缀污染时接管非管理类命令，避免依赖宿主改动。
+    if text != raw_text
+        && let Some(response) = handle_prefixed_command(&bot, event, text, state).await?
+    {
+        return Ok(response);
+    }
+    if is_reserved_command(text) {
         return Ok(PluginResponse::Continue);
     }
     let Some(rest) = strip_command_prefix(text, &config.command_prefix) else {
@@ -2758,9 +2865,6 @@ async fn event_impl(state: &MemesState, event: &Event<'_>) -> Result<PluginRespo
         }
         return Ok(PluginResponse::Continue);
     }
-    let Some(bot) = context.bot().cloned() else {
-        return Ok(PluginResponse::Continue);
-    };
     if lock_read(&state.infos).is_none() {
         if !explicit_prefix {
             return Ok(PluginResponse::Continue);
@@ -4157,6 +4261,38 @@ mod input_tests {
             })
             .expect("send action");
         assert_eq!(action["reply_current"], true);
+    }
+
+    #[tokio::test]
+    async fn plugin_fallback_dispatches_prefixed_image_tool() {
+        let mock = start_mock().await;
+        let (_host, plugin, _mounted) = loaded_plugin(&mock.base_url).await;
+        let test = connected_test();
+        let (raw, domain) = onebot_domain(
+            vec![
+                MessageSegment::Image {
+                    source: FileSource::from_wire(format!(
+                        "base64://{}",
+                        STANDARD.encode(sample_png())
+                    )),
+                    id: None,
+                },
+                MessageSegment::text("水平翻转"),
+            ],
+            "水平翻转",
+        );
+        let event = Event::with_domain(&raw, Some(&domain));
+
+        let response = handle_prefixed_command(test.bot(), &event, "水平翻转", plugin.state())
+            .await
+            .unwrap();
+        assert!(matches!(response, Some(PluginResponse::Stop)));
+        assert_eq!(test.sent_messages().len(), 1);
+        assert!(
+            mock.requests()
+                .iter()
+                .any(|request| request.path == "/tools/image_operations/flip_horizontal")
+        );
     }
 
     #[tokio::test]
