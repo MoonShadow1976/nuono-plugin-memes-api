@@ -31,11 +31,11 @@ use api::{ApiError, Backend, ImageInput, MemeApi, MemeInfo, build_http};
 use config::Config;
 use generator::GeneratorManager;
 
-const LUCIELLE_PNG: &[u8] = include_bytes!("../assets/Lucielle.png");
+const NAIWA_PNG: &[u8] = include_bytes!("../assets/naiwa.png");
 
 fn fallback_preview_image() -> Vec<u8> {
-    if image::load_from_memory(LUCIELLE_PNG).is_ok() {
-        LUCIELLE_PNG.to_vec()
+    if image::load_from_memory(NAIWA_PNG).is_ok() {
+        NAIWA_PNG.to_vec()
     } else {
         render::blank_png(8, 8).unwrap_or_default()
     }
@@ -48,7 +48,8 @@ const HELP: &str = "表情包制作（meme-generator API）
 选项示例：--expression happy、-e happy；也可省略前缀：对称 上、对称 direction top；-- 之后全按文字
 快捷指令可直接使用，例如：爱丽丝说 你好、一直一直、低情商 我饿了 高情商 我也饿了
 图片表情：把图片和指令放在同一条消息里发送；支持 @用户、自己、回复图片（包括机器人自己发出的图）。
-图片不足时自动用发送者头像补位；文字不足时使用模板默认文字。回复直接发送，不引用用户触发消息；QQ 官方保留被动回复上下文。
+图片不足时自动用发送者头像补位；文字不足时先用模板默认文字，必填文字仍缺时用被 @ 用户或命令发起人的昵称兜底。
+消息里的 [图片]、[回复]、[at ID] 等 [ ] 包裹体不会当作文字传入；[at ID] 和真实 @ 一样会读取头像。回复直接发送，不引用用户触发消息；QQ 官方保留被动回复上下文。
 后端：api_type 支持 auto / py / rs；Python 与 Rust 版 meme-generator 均可，图片操作仅 Rust 版支持。
 发送「表情列表」绘制全部表情总览；「表情帮助」绘制本帮助图；「表情搜索 <词>」查找；「表情详情 <关键词>」查看选项和快捷指令；「表情更新」刷新服务端列表。
 「标签列表」绘制标签总览；「禁用标签 <标签1,标签2>」「启用标签 <标签1,标签2>」按标签禁用；「禁用表情 <名称1,名称2>」「启用表情 <名称1,名称2>」单独禁用。多个名称可用逗号或空格分隔。
@@ -317,6 +318,15 @@ async fn handle_make(
     config: &Config,
     report_errors: bool,
 ) -> Result<PluginResponse> {
+    let raw_args = args.trim();
+    if raw_args.is_empty() {
+        return Ok(PluginResponse::Continue);
+    }
+    // 先记下 @ 到的人，再从文字里剔除 `[...]` 占位和 @ID 文本形态。
+    let mentions = mention_identities(event, raw_args);
+    let at_ids = mention_ids(event, raw_args);
+    let stripped = strip_message_placeholders(raw_args);
+    let args = strip_mention_markup(&stripped, &at_ids);
     let args = args.trim();
     if args.is_empty() {
         return Ok(PluginResponse::Continue);
@@ -352,8 +362,9 @@ async fn handle_make(
     }
     let info = resolved.info.clone();
     let mut texts = resolved.texts;
-    let avatars = avatars_for_texts(event, &mut texts);
-    fill_texts_from_mentions(event, &info, &mut texts);
+    let avatars = avatars_for_texts(event, &mut texts, &mentions);
+    let mut nicknames = Vec::new();
+    fill_texts_from_mentions(bot, event, &info, &mut texts, &mentions, &mut nicknames).await;
     // 纯文字模板不需要图片；不要为了读取引用图而让一条纯文字表情失败。
     let sources = if info.params.max_images == 0 {
         Vec::new()
@@ -625,14 +636,14 @@ async fn template_detail(
                     preview_texts.push("示例文字".to_string());
                 }
                 preview_texts.truncate(info.params.max_texts);
-                let blank = match context.assets().read("Lucielle.png").await {
+                let blank = match context.assets().read("naiwa.png").await {
                     Ok(bytes) if image::load_from_memory(&bytes).is_ok() => bytes.to_vec(),
                     Ok(_) => {
-                        tracing::warn!("Lucielle.png 不是有效图片，使用内置素材");
+                        tracing::warn!("naiwa.png 不是有效图片，使用内置素材");
                         fallback_preview_image()
                     }
                     Err(error) => {
-                        tracing::warn!(error = %error, "读取 Lucielle.png 失败，使用内置素材");
+                        tracing::warn!(error = %error, "读取 naiwa.png 失败，使用内置素材");
                         fallback_preview_image()
                     }
                 };
@@ -1298,7 +1309,13 @@ async fn random_meme(
     };
     let infos = visible_infos(state, all_infos.as_slice(), &config);
 
-    let raw = data.args.trim();
+    let raw_args = data.args.trim();
+    // 与直接制作一致：@ 到的人单独记下，文字里不保留 `[...]` 占位和 @ID。
+    let mentions = mention_identities(event, raw_args);
+    let at_ids = mention_ids(event, raw_args);
+    let stripped = strip_message_placeholders(raw_args);
+    let raw = strip_mention_markup(&stripped, &at_ids);
+    let raw = raw.trim();
     if let Some(word) = blocked_word(&config, raw) {
         send_now(bot, format!("输入包含违禁词「{word}」，已拒绝绘制。")).await?;
         return Ok(());
@@ -1319,13 +1336,14 @@ async fn random_meme(
     };
 
     let mut candidates = Vec::new();
+    let mut nicknames = Vec::new();
     for info in infos.iter() {
         let Ok(parsed) = args::parse_for_info(info, raw) else {
             continue;
         };
         let mut texts = parsed.texts;
-        let avatars = avatars_for_texts(event, &mut texts);
-        fill_texts_from_mentions(event, info, &mut texts);
+        let avatars = avatars_for_texts(event, &mut texts, &mentions);
+        fill_texts_from_mentions(bot, event, info, &mut texts, &mentions, &mut nicknames).await;
         let text_count = if texts.is_empty() && !info.params.default_texts.is_empty() {
             info.params.default_texts.len()
         } else {
@@ -2315,6 +2333,66 @@ fn strip_leading_placeholder(text: &str) -> Option<&str> {
     Some(&rest[end + 1..])
 }
 
+/// 去掉文本里全部 `[...]` 消息段占位（`[图片]`、`[回复]`、`[at ID]`、
+/// `[CQ:at,qq=ID]` 等）。
+///
+/// 占位来自宿主对非文字消息段的投影，不是用户输入的文字；传给 meme-generator
+/// 会被当成文字画进表情。未闭合的 `[` 原样保留，避免误删手打内容。
+fn strip_message_placeholders(text: &str) -> String {
+    let mut result = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find('[') {
+        let after = &rest[start + 1..];
+        let Some(end) = after.find(']') else {
+            break;
+        };
+        result.push_str(&rest[..start]);
+        rest = &after[end + 1..];
+    }
+    result.push_str(rest);
+    result
+}
+
+/// 去掉真实 @ 提及的文本形态（`@ID`、`<@ID>`、`<@!ID>`）。
+///
+/// 只处理消息段或 `[at ID]` 占位里确实存在的 at，手打的 `@ID` 不受影响。
+fn strip_mention_markup(text: &str, mentioned: &[String]) -> String {
+    let mut current = text.to_string();
+    for id in mentioned {
+        if id.is_empty() {
+            continue;
+        }
+        for pattern in [format!("<@!{id}>"), format!("<@{id}>"), format!("@{id}")] {
+            current = strip_mention_pattern(&current, &pattern);
+        }
+    }
+    current
+}
+
+/// 删除一处提及文本；`@ID` 后面必须是边界，避免 `@111` 吃掉 `@1111` 的前缀。
+fn strip_mention_pattern(text: &str, pattern: &str) -> String {
+    let needs_boundary = pattern.starts_with('@');
+    let mut result = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(index) = rest.find(pattern) {
+        let after = &rest[index + pattern.len()..];
+        let boundary = !needs_boundary
+            || after
+                .chars()
+                .next()
+                .is_none_or(|character| !character.is_ascii_alphanumeric() && character != '_');
+        result.push_str(&rest[..index]);
+        if boundary {
+            rest = after;
+        } else {
+            result.push_str(pattern);
+            rest = after;
+        }
+    }
+    result.push_str(rest);
+    result
+}
+
 /// 提取消息段里真实 @ 到的用户 ID，不依赖发送者身份。
 fn mentioned_ids(event: &Event<'_>) -> Vec<String> {
     let mut ids = Vec::new();
@@ -2384,19 +2462,74 @@ fn strip_command_prefix<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
     Some(text[prefix.len()..].trim_start())
 }
 
-fn fill_texts_from_mentions(event: &Event<'_>, info: &MemeInfo, texts: &mut Vec<String>) {
+/// 正文里全部真实 @ 目标：消息段优先，再补文本占位里的 at。
+fn mention_ids(event: &Event<'_>, raw_text: &str) -> Vec<String> {
+    let mut ids = mentioned_ids(event);
+    for id in inputs::at_ids_in_text(raw_text) {
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    ids
+}
+
+/// 当前消息 @ 到的人：消息段里的 at 优先，再补 `[at ID]` 这类文本占位。
+fn mention_identities(event: &Event<'_>, raw_text: &str) -> Vec<IdentityRef> {
+    let mut identities = inputs::mentioned_identities(event);
+    for identity in inputs::mentioned_identities_in_text(event, raw_text) {
+        if !identities.contains(&identity) {
+            identities.push(identity);
+        }
+    }
+    identities
+}
+
+/// 表情必填文字不足时的兜底：先取被 @ 用户的昵称，再退回命令发起人的昵称。
+///
+/// 文本里的消息段占位（如 `[at 1111]`）已经被剔除，所以「鸡[at 1111]」只剩
+/// 「鸡」；当表情确实需要文字而用户没给时，用昵称补齐，避免把数字 ID 画进表情。
+/// 有默认文案且完全没有文字时仍走模板默认值，保持原有行为。
+async fn fill_texts_from_mentions(
+    bot: &Bot,
+    event: &Event<'_>,
+    info: &MemeInfo,
+    texts: &mut Vec<String>,
+    mentions: &[IdentityRef],
+    nickname_cache: &mut Vec<(String, Option<String>)>,
+) {
     if texts.len() >= info.params.min_texts {
         return;
     }
-    let mut names = Vec::new();
+    if texts.is_empty() && info.params.default_texts.len() >= info.params.min_texts {
+        return;
+    }
+    let mut names: Vec<String> = Vec::new();
     if event.text().contains("自己") {
-        let name = event.sender_nick().trim();
-        if !name.is_empty() {
-            names.push(name.to_string());
+        push_unique_name(&mut names, event.sender_nick());
+    }
+    let display_names = inputs::mention_display_names(event);
+    for identity in mentions {
+        if texts.len() + names.len() >= info.params.min_texts {
+            break;
+        }
+        let id = identity.value().as_str().to_string();
+        let name = match display_names.iter().find(|(mentioned, _)| mentioned == &id) {
+            Some((_, name)) => Some(name.clone()),
+            None => match nickname_cache.iter().find(|(cached, _)| cached == &id) {
+                Some((_, name)) => name.clone(),
+                None => {
+                    let name = inputs::read_nickname(bot, event, identity).await;
+                    nickname_cache.push((id.clone(), name.clone()));
+                    name
+                }
+            },
+        };
+        if let Some(name) = name {
+            push_unique_name(&mut names, &name);
         }
     }
-    for identity in inputs::mentioned_identities(event) {
-        names.push(identity.value().to_string());
+    if texts.len() + names.len() < info.params.min_texts {
+        push_unique_name(&mut names, event.sender_nick());
     }
     for name in names {
         if texts.len() >= info.params.min_texts {
@@ -2408,7 +2541,18 @@ fn fill_texts_from_mentions(event: &Event<'_>, info: &MemeInfo, texts: &mut Vec<
     }
 }
 
-fn avatars_for_texts(event: &Event<'_>, texts: &mut Vec<String>) -> Vec<IdentityRef> {
+fn push_unique_name(names: &mut Vec<String>, name: &str) {
+    let name = name.trim();
+    if !name.is_empty() && !names.iter().any(|item| item == name) {
+        names.push(name.to_string());
+    }
+}
+
+fn avatars_for_texts(
+    event: &Event<'_>,
+    texts: &mut Vec<String>,
+    mentions: &[IdentityRef],
+) -> Vec<IdentityRef> {
     let mut avatars = Vec::new();
     if let Some(actor) = inputs::self_identity(event)
         && texts.iter().any(|text| text == "自己")
@@ -2416,7 +2560,11 @@ fn avatars_for_texts(event: &Event<'_>, texts: &mut Vec<String>) -> Vec<Identity
         texts.retain(|text| text != "自己");
         avatars.push(actor);
     }
-    avatars.extend(inputs::mentioned_identities(event));
+    for identity in mentions {
+        if !avatars.contains(identity) {
+            avatars.push(identity.clone());
+        }
+    }
     avatars
 }
 
@@ -2906,8 +3054,8 @@ impl Plugin for Memes {
     async fn mount(&self, ctx: PluginContext) -> NuonoResult<MountedPlugin> {
         // 详情图默认素材随插件编译，但运行期只读 data/<插件>/assets。
         // 首次挂载时落盘一次；已有同名文件则保留用户替换的版本。
-        if let Err(error) = ctx.assets().install("Lucielle.png", LUCIELLE_PNG).await {
-            tracing::warn!(error = %error, "安装内置 Lucielle.png 失败，详情图将使用编译内置素材");
+        if let Err(error) = ctx.assets().install("naiwa.png", NAIWA_PNG).await {
+            tracing::warn!(error = %error, "安装内置 naiwa.png 失败，详情图将使用编译内置素材");
         }
         let state = self
             .state
@@ -3258,20 +3406,20 @@ mod tests {
     }
 
     #[test]
-    fn lucielle_asset_is_valid() {
-        assert!(image::load_from_memory(LUCIELLE_PNG).is_ok());
+    fn naiwa_asset_is_valid() {
+        assert!(image::load_from_memory(NAIWA_PNG).is_ok());
     }
 
     #[tokio::test]
-    async fn lucielle_asset_is_installed_on_mount() {
+    async fn naiwa_asset_is_installed_on_mount() {
         let (_host, _plugin, mounted) = loaded_plugin("http://127.0.0.1:2233").await;
         let bytes = mounted
             .context()
             .assets()
-            .read("Lucielle.png")
+            .read("naiwa.png")
             .await
             .expect("挂载后应能读取详情图素材");
-        assert_eq!(&*bytes, LUCIELLE_PNG);
+        assert_eq!(&*bytes, NAIWA_PNG);
     }
 
     #[test]
@@ -3557,6 +3705,50 @@ mod tests {
             "@1550187139 对称",
             "手打 @ID 不是真实 at 时不应剥离"
         );
+    }
+
+    #[test]
+    fn strips_placeholders_and_mention_markup_from_text() {
+        for (raw, expected) in [
+            ("鸡[at 1111]", "鸡"),
+            ("鸡[at 1111]好吃", "鸡好吃"),
+            ("[at 1111]", ""),
+            ("[图片][回复]你好", "你好"),
+            ("[CQ:at,qq=1111]你好", "你好"),
+            ("[文件:图片.png]你好", "你好"),
+            ("【方括号】保留", "【方括号】保留"),
+            ("未闭合[", "未闭合["),
+        ] {
+            assert_eq!(strip_message_placeholders(raw), expected, "{raw}");
+        }
+
+        let mentioned = vec!["1111".to_string()];
+        for (raw, expected) in [
+            ("鸡@1111好吃", "鸡好吃"),
+            ("鸡<@1111>好吃", "鸡好吃"),
+            ("鸡<@!1111>好吃", "鸡好吃"),
+            ("鸡@11112", "鸡@11112"),
+            ("手打@9999", "手打@9999"),
+        ] {
+            assert_eq!(strip_mention_markup(raw, &mentioned), expected, "{raw}");
+        }
+        assert_eq!(
+            strip_mention_markup("鸡@all好吃", &["all".to_string()]),
+            "鸡好吃"
+        );
+    }
+
+    #[test]
+    fn parses_at_placeholders() {
+        assert_eq!(inputs::at_ids_in_text("鸡[at 1111]"), vec!["1111"]);
+        assert_eq!(inputs::at_ids_in_text("[CQ:at,qq=222]鸡"), vec!["222"]);
+        assert_eq!(
+            inputs::at_ids_in_text("[at 1][CQ:at,qq=2][图片]"),
+            vec!["1", "2"]
+        );
+        assert!(inputs::at_ids_in_text("[图片][回复]").is_empty());
+        assert!(inputs::at_ids_in_text("[attach]").is_empty());
+        assert!(inputs::at_ids_in_text("[CQ:at,qq=all]").is_empty());
     }
 
     #[test]
@@ -4016,7 +4208,7 @@ mod live_tests {
 #[allow(unused_variables)]
 mod input_tests {
     use super::*;
-    use crate::test_support::{sample_png, start_mock};
+    use crate::test_support::{sample_png, start_mock, start_mock_with};
     use base64::engine::general_purpose::STANDARD;
     use nuono_plugin::RuntimeBotRoute;
     use nuono_plugin::domain::{
@@ -4072,7 +4264,8 @@ mod input_tests {
             },
             "user_id": "456",
             "message_id": "1",
-            "raw_message": text
+            "raw_message": text,
+            "sender": {"user_id": "456", "nickname": "发起人"}
         });
         let message = DomainMessage::new("1", segments, actor.clone(), raw.clone()).unwrap();
         let conversation = ConversationRef::direct(actor.clone(), None).unwrap();
@@ -4103,13 +4296,23 @@ mod input_tests {
         raw: &Value,
         domain: &DomainEvent,
     ) -> Vec<String> {
+        run_meme_with_args(test, plugin, raw, domain, "要图").await
+    }
+
+    async fn run_meme_with_args(
+        test: &TestBot,
+        plugin: &Memes,
+        raw: &Value,
+        domain: &DomainEvent,
+        args: &str,
+    ) -> Vec<String> {
         let event = Event::with_domain(raw, Some(domain));
         let context = plugin.context();
         let config = context.typed_config::<Config>().unwrap();
         let response = handle_make(
             test.bot(),
             &event,
-            "要图",
+            args,
             plugin.state(),
             &context,
             &config,
@@ -4185,6 +4388,157 @@ mod input_tests {
             .find(|action| action["action"] == "read_user_avatar")
             .expect("avatar request");
         assert_eq!(avatar["params"]["identity"]["value"], "789");
+    }
+
+    #[tokio::test]
+    async fn at_placeholder_is_not_passed_as_meme_text() {
+        let mock = start_mock().await;
+        let (_host, plugin, mounted) = loaded_plugin(&mock.base_url).await;
+        let mut test = connected_test();
+        test.push_reply(json!({
+            "status": "available",
+            "base64": STANDARD.encode(sample_png())
+        }));
+        let (raw, domain) = onebot_domain(
+            vec![MessageSegment::text("表情 测试鸡[at 789]")],
+            "表情 测试鸡[at 789]",
+        );
+
+        let images = run_meme_with_args(&test, &plugin, &raw, &domain, "测试鸡[at 789]").await;
+        assert_eq!(images.len(), 1);
+        assert!(images[0].contains("base64://"), "{}", images[0]);
+        let generate = mock
+            .requests()
+            .into_iter()
+            .find(|request| request.path == "/memes/test")
+            .expect("generate request");
+        let texts = &generate.body.as_ref().unwrap()["texts"];
+        assert_eq!(texts, &json!(["鸡"]));
+        assert!(!texts.to_string().contains("at"), "{texts}");
+        assert!(!texts.to_string().contains("789"), "{texts}");
+    }
+
+    #[tokio::test]
+    async fn at_placeholder_uses_avatar_as_image() {
+        let info = json!({
+            "key": "both",
+            "params": {
+                "min_images": 1,
+                "max_images": 1,
+                "min_texts": 1,
+                "max_texts": 1,
+                "default_texts": [],
+                "options": []
+            },
+            "keywords": ["图文"],
+            "tags": []
+        });
+        let mock = start_mock_with(vec![info]).await;
+        let (_host, plugin, mounted) = loaded_plugin(&mock.base_url).await;
+        let mut test = connected_test();
+        test.push_reply(json!({
+            "status": "available",
+            "base64": STANDARD.encode(sample_png())
+        }));
+        let (raw, domain) = onebot_domain(
+            vec![MessageSegment::text("表情 图文你好[CQ:at,qq=789]")],
+            "表情 图文你好[CQ:at,qq=789]",
+        );
+
+        let images =
+            run_meme_with_args(&test, &plugin, &raw, &domain, "图文你好[CQ:at,qq=789]").await;
+        assert_eq!(images.len(), 1);
+        assert!(images[0].contains("base64://"), "{}", images[0]);
+        let avatar = test
+            .actions()
+            .into_iter()
+            .find(|action| action["action"] == "read_user_avatar")
+            .expect("avatar request");
+        assert_eq!(avatar["params"]["identity"]["value"], "789");
+        let generate = mock
+            .requests()
+            .into_iter()
+            .find(|request| request.path == "/memes/both")
+            .expect("generate request");
+        assert_eq!(generate.body.as_ref().unwrap()["texts"], json!(["你好"]));
+    }
+
+    fn text_meme_info() -> Value {
+        json!({
+            "key": "say",
+            "params": {
+                "min_images": 0,
+                "max_images": 0,
+                "min_texts": 1,
+                "max_texts": 1,
+                "default_texts": [],
+                "options": []
+            },
+            "keywords": ["说说"],
+            "tags": []
+        })
+    }
+
+    #[tokio::test]
+    async fn text_meme_falls_back_to_mentioned_nickname() {
+        let mock = start_mock_with(vec![text_meme_info()]).await;
+        let (_host, plugin, mounted) = loaded_plugin(&mock.base_url).await;
+        let mut test = connected_test();
+        test.push_reply(json!({
+            "status": "ok",
+            "retcode": 0,
+            "data": {"user_id": 789, "nickname": "小明", "card": ""}
+        }));
+        let (raw, domain) = onebot_domain(
+            vec![
+                MessageSegment::text("表情 说说"),
+                MessageSegment::At {
+                    user_id: "789".to_string(),
+                },
+            ],
+            "表情 说说[at 789]",
+        );
+
+        let images = run_meme_with_args(&test, &plugin, &raw, &domain, "说说[at 789]").await;
+        assert_eq!(images.len(), 1);
+        let lookup = test
+            .actions()
+            .into_iter()
+            .find(|action| action["action"] == "get_stranger_info")
+            .expect("nickname lookup");
+        assert_eq!(lookup["params"]["user_id"], 789);
+        let generate = mock
+            .requests()
+            .into_iter()
+            .find(|request| request.path == "/memes/say")
+            .expect("generate request");
+        assert_eq!(generate.body.as_ref().unwrap()["texts"], json!(["小明"]));
+    }
+
+    #[tokio::test]
+    async fn text_meme_falls_back_to_sender_nickname() {
+        let mock = start_mock_with(vec![text_meme_info()]).await;
+        let (_host, plugin, mounted) = loaded_plugin(&mock.base_url).await;
+        let mut test = connected_test();
+        test.push_reply(Value::Null);
+        let (raw, domain) = onebot_domain(
+            vec![
+                MessageSegment::text("表情 说说"),
+                MessageSegment::At {
+                    user_id: "789".to_string(),
+                },
+            ],
+            "表情 说说[at 789]",
+        );
+
+        let images = run_meme_with_args(&test, &plugin, &raw, &domain, "说说[at 789]").await;
+        assert_eq!(images.len(), 1);
+        let generate = mock
+            .requests()
+            .into_iter()
+            .find(|request| request.path == "/memes/say")
+            .expect("generate request");
+        assert_eq!(generate.body.as_ref().unwrap()["texts"], json!(["发起人"]));
     }
 
     #[test]
