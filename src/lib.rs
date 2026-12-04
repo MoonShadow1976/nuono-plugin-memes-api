@@ -121,7 +121,7 @@ const RESERVED_COMMANDS: &[&str] = &[
 ];
 
 const PLUGIN_ID: &str = "nuono-plugin-memes-api";
-const PLUGIN_VERSION: &str = "1.6.7";
+const PLUGIN_VERSION: &str = "1.6.8";
 
 struct MemesState {
     context: PluginContext,
@@ -2356,11 +2356,9 @@ fn mentioned_ids(event: &Event<'_>) -> Vec<String> {
 
 fn strip_leading_at_mention<'a>(text: &'a str, mentioned: &[String]) -> Option<&'a str> {
     let rest = text.strip_prefix('@')?;
-    let end = rest.find(char::is_whitespace)?;
     mentioned
         .iter()
-        .any(|id| id == &rest[..end])
-        .then(|| &rest[end..])
+        .find_map(|id| rest.strip_prefix(id.as_str()))
 }
 
 fn strip_leading_angle_mention<'a>(text: &'a str, mentioned: &[String]) -> Option<&'a str> {
