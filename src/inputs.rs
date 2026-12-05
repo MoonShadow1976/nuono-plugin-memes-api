@@ -9,7 +9,7 @@ use nuono_plugin::domain::{
 use nuono_plugin::media::MAX_IMAGE_BYTES;
 use nuono_plugin::serde_json::json;
 use nuono_plugin::tracing;
-use nuono_plugin::{Bot, Event, MessageLookup, PluginContext, UserAvatar, UserAvatarRequest};
+use nuono_plugin::{Bot, Event, PluginContext, UserAvatar, UserAvatarRequest};
 
 use crate::api::ImageInput;
 
@@ -58,10 +58,10 @@ pub(crate) fn current_image_sources(event: &Event<'_>) -> Vec<String> {
     sources
 }
 
-/// 引用消息里的图片：优先读取统一消息体的 `reply` 快照。
+/// 引用消息里的图片：只读取统一消息体的 `reply` 快照。
 ///
-/// OneBot v11 标准 reply 段通常只有消息 ID，没有图片快照；快照为空时由
-/// [`ordered_image_sources`] 通过宿主 `get_message` 反查被引用消息。
+/// 宿主在分发前已为 OneBot v11 等原包只有消息 ID 的平台补齐引用快照（正文、发送者
+/// 与图片），QQ 官方等平台则由适配器直接提供，插件不判断平台、不再自行反查。
 pub(crate) fn reply_image_sources(event: &Event<'_>) -> Vec<String> {
     let mut sources = Vec::new();
     if let Some(domain) = event.domain_event()
@@ -112,161 +112,24 @@ pub(crate) fn reply_image_sources(event: &Event<'_>) -> Vec<String> {
     sources
 }
 
-/// 当前消息引用的被回复消息 ID。
-pub(crate) fn reply_message_id(event: &Event<'_>) -> Option<String> {
-    if let Some(domain) = event.domain_event()
-        && let DomainEventKind::Message(message) = &domain.kind
-    {
-        for segment in &message.segments {
-            if let MessageSegment::Reply { message_id, .. } = segment {
-                let value = message_id.trim();
-                if !value.is_empty() {
-                    return Some(value.to_string());
-                }
-            }
-        }
-    }
-    if let Some(segments) = event.message().and_then(Value::as_array) {
-        for segment in segments {
-            if segment.get("type").and_then(Value::as_str) != Some("reply") {
-                continue;
-            }
-            if let Some(value) = segment
-                .get("data")
-                .and_then(|data| data.get("id"))
-                .and_then(Value::as_str)
-            {
-                let value = value.trim();
-                if !value.is_empty() {
-                    return Some(value.to_string());
-                }
-            }
-        }
-    }
-    None
-}
-
 /// 按「引用/回复图片 > 当前消息图片」组装，最后才由调用方追加头像。
 ///
-/// 引用快照自带图片时直接使用；快照为空（OneBot v11 的常见情况）时反查被引用
-/// 消息，优先拿到机器人自己发出、随后又被用户引用的图片。
-pub(crate) async fn ordered_image_sources(
-    bot: &Bot,
+/// 引用图与当前消息图片都只来自统一消息体；引用图优先，便于继续对机器人发过的
+/// 图片做对称、翻转等操作。
+pub(crate) fn ordered_image_sources(
     event: &Event<'_>,
     allow_reply: bool,
     allow_message: bool,
-) -> std::result::Result<Vec<String>, String> {
+) -> Vec<String> {
     let mut sources = Vec::new();
     if allow_reply {
-        let snapshot = reply_image_sources(event);
-        if !snapshot.is_empty() {
-            sources.extend(snapshot);
-        } else if reply_message_id(event).is_some() {
-            sources.extend(fetched_reply_image_sources(bot, event).await?);
-        }
+        sources.extend(reply_image_sources(event));
     }
     if allow_message {
         sources.extend(current_image_sources(event));
     }
     let mut seen = std::collections::HashSet::new();
     sources.retain(|source| seen.insert(source.clone()));
-    Ok(sources)
-}
-
-async fn fetched_reply_image_sources(
-    bot: &Bot,
-    event: &Event<'_>,
-) -> std::result::Result<Vec<String>, String> {
-    let Some(message_id) = reply_message_id(event) else {
-        return Ok(Vec::new());
-    };
-    let Some(route) = event.route() else {
-        return Err("事件缺少机器人路由，无法读取回复图片".to_string());
-    };
-    let lookup = bot
-        .get_message(&route, &message_id)
-        .await
-        .map_err(|error| format!("读取引用消息失败：{error}"))?;
-    let MessageLookup::Available(message) = lookup else {
-        return Ok(Vec::new());
-    };
-    let mut sources = image_sources_from_segments(&message.segments);
-    if sources.is_empty() {
-        sources = image_sources_from_value(&message.raw);
-    }
-    Ok(sources)
-}
-
-fn image_sources_from_segments(segments: &[MessageSegment]) -> Vec<String> {
-    let mut sources = Vec::new();
-    for segment in segments {
-        if let MessageSegment::Image { source, .. } = segment {
-            let value = source.as_str().trim();
-            if !value.is_empty() {
-                sources.push(value.to_string());
-            }
-        }
-    }
-    sources
-}
-
-/// 从 OneBot `get_msg` 原生响应中兜底提取图片。
-fn image_sources_from_value(value: &Value) -> Vec<String> {
-    let message = value
-        .get("message")
-        .or_else(|| value.get("data").and_then(|data| data.get("message")));
-    if let Some(segments) = message.and_then(Value::as_array) {
-        let mut sources = Vec::new();
-        for segment in segments {
-            if segment.get("type").and_then(Value::as_str) != Some("image") {
-                continue;
-            }
-            let data = segment.get("data");
-            let source = data
-                .and_then(|data| data.get("url"))
-                .and_then(Value::as_str)
-                .filter(|value| !value.trim().is_empty())
-                .or_else(|| {
-                    data.and_then(|data| data.get("file"))
-                        .and_then(Value::as_str)
-                });
-            if let Some(source) = source {
-                let source = source.trim();
-                if !source.is_empty() {
-                    sources.push(source.to_string());
-                }
-            }
-        }
-        if !sources.is_empty() {
-            return sources;
-        }
-    }
-
-    let raw = value
-        .get("raw_message")
-        .and_then(Value::as_str)
-        .or_else(|| {
-            value
-                .get("data")
-                .and_then(|data| data.get("raw_message"))
-                .and_then(Value::as_str)
-        })
-        .unwrap_or("");
-    cq_image_sources(raw)
-}
-
-fn cq_image_sources(raw: &str) -> Vec<String> {
-    let mut sources = Vec::new();
-    for chunk in raw.split("[CQ:image,").skip(1) {
-        let body = chunk.split(']').next().unwrap_or("");
-        let Some(value) = body.split("file=").nth(1) else {
-            continue;
-        };
-        let value = value.split(',').next().unwrap_or("").replace("&#44;", ",");
-        if !value.is_empty() {
-            sources.push(value);
-        }
-    }
     sources
 }
 

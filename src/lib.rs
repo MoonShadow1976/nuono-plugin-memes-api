@@ -369,17 +369,11 @@ async fn handle_make(
     let sources = if info.params.max_images == 0 {
         Vec::new()
     } else {
-        match inputs::ordered_image_sources(
-            bot,
+        inputs::ordered_image_sources(
             event,
             config.allow_reply_images,
             config.allow_message_images,
         )
-        .await
-        {
-            Ok(sources) => sources,
-            Err(message) => return Ok(with_passive_reply(event, event.reply_text(message))),
-        }
     };
     match prepare_meme(
         bot,
@@ -1320,20 +1314,11 @@ async fn random_meme(
         send_now(bot, format!("输入包含违禁词「{word}」，已拒绝绘制。")).await?;
         return Ok(());
     }
-    let sources = match inputs::ordered_image_sources(
-        bot,
+    let sources = inputs::ordered_image_sources(
         event,
         config.allow_reply_images,
         config.allow_message_images,
-    )
-    .await
-    {
-        Ok(sources) => sources,
-        Err(message) => {
-            send_now(bot, message).await?;
-            return Ok(());
-        }
-    };
+    );
 
     let mut candidates = Vec::new();
     let mut nicknames = Vec::new();
@@ -1851,13 +1836,7 @@ async fn operation_images(
     event: &Event<'_>,
     context: &PluginContext,
 ) -> Result<Option<Vec<Vec<u8>>>> {
-    let sources = match inputs::ordered_image_sources(bot, event, true, true).await {
-        Ok(sources) => sources,
-        Err(message) => {
-            send_now(bot, message).await?;
-            return Ok(None);
-        }
-    };
+    let sources = inputs::ordered_image_sources(event, true, true);
     match inputs::read_images(bot, event, context, &sources).await {
         Ok(images) => Ok(Some(images.into_iter().map(|image| image.data).collect())),
         Err(message) => {
@@ -3320,8 +3299,8 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn image_source_switches_are_respected() {
+    #[test]
+    fn image_source_switches_are_respected() {
         let raw = json!({
             "message": [
                 {
@@ -3336,29 +3315,19 @@ mod tests {
             ]
         });
         let event = Event::new(&raw);
-        let test = TestBot::new();
-        assert!(
-            inputs::ordered_image_sources(test.bot(), &event, false, false)
-                .await
-                .unwrap()
-                .is_empty()
-        );
+        assert!(inputs::ordered_image_sources(&event, false, false).is_empty());
         assert_eq!(
-            inputs::ordered_image_sources(test.bot(), &event, false, true)
-                .await
-                .unwrap(),
+            inputs::ordered_image_sources(&event, false, true),
             vec!["https://example.invalid/current.png"]
         );
         assert_eq!(
-            inputs::ordered_image_sources(test.bot(), &event, true, false)
-                .await
-                .unwrap(),
+            inputs::ordered_image_sources(&event, true, false),
             vec!["https://example.invalid/quoted.png"]
         );
     }
 
-    #[tokio::test]
-    async fn reply_image_outranks_current_message_image() {
+    #[test]
+    fn reply_image_outranks_current_message_image() {
         let raw = json!({
             "message": [
                 {
@@ -3372,10 +3341,7 @@ mod tests {
             ]
         });
         let event = Event::new(&raw);
-        let test = TestBot::new();
-        let sources = inputs::ordered_image_sources(test.bot(), &event, true, true)
-            .await
-            .unwrap();
+        let sources = inputs::ordered_image_sources(&event, true, true);
         assert_eq!(
             sources,
             vec![
@@ -4772,18 +4738,11 @@ mod input_tests {
     }
 
     #[tokio::test]
-    async fn quoted_bot_image_is_fetched_when_snapshot_has_no_images() {
+    async fn onebot_enriched_reply_snapshot_image_is_used() {
         let mock = start_mock().await;
         let (_host, plugin, _mounted) = loaded_plugin(&mock.base_url).await;
-        let mut test = connected_test();
-        test.push_reply(json!({
-            "message_id": 2,
-            "message": [
-                {"type": "image", "data": {"file": format!("base64://{}", STANDARD.encode(sample_png()))}}
-            ],
-            "sender": {"user_id": 10000, "nickname": "bot"}
-        }));
-        let (raw, domain) = onebot_domain(
+        let test = connected_test();
+        let (mut raw, domain) = onebot_domain(
             vec![
                 MessageSegment::Reply {
                     message_id: "2".to_string(),
@@ -4795,42 +4754,51 @@ mod input_tests {
             ],
             "表情 要图",
         );
+        // 宿主在分发前已把被引用消息的图片补进统一消息体。
+        raw["message"] = json!([
+            {
+                "type": "reply",
+                "data": {
+                    "id": "2",
+                    "sender_id": "10000",
+                    "images": [format!("base64://{}", STANDARD.encode(sample_png()))]
+                }
+            },
+            {"type": "text", "data": {"text": "表情 要图"}}
+        ]);
 
         let images = run_meme(&test, &plugin, &raw, &domain).await;
         assert_eq!(images.len(), 1);
         assert!(images[0].contains("base64://iVBORw0KGgo"), "{}", images[0]);
         assert!(
-            test.actions()
-                .iter()
-                .any(|action| action["action"] == "get_message"),
-            "快照没有图片时应当反查被引用消息"
-        );
-        assert!(
             mock.requests()
                 .iter()
                 .any(|request| request.path == "/memes/needimage")
         );
+        assert!(
+            !test
+                .actions()
+                .iter()
+                .any(|action| action["action"] == "get_message"),
+            "统一消息体已带引用图，不应再反查"
+        );
     }
 
     #[tokio::test]
-    async fn image_operation_uses_quoted_bot_image() {
+    async fn image_operation_uses_quoted_snapshot_image() {
         let mock = start_mock().await;
         let (_host, _plugin, mounted) = loaded_plugin(&mock.base_url).await;
-        let mut test = connected_test();
-        test.push_reply(json!({
-            "message_id": 2,
-            "message": [
-                {"type": "image", "data": {"file": format!("base64://{}", STANDARD.encode(sample_png()))}}
-            ],
-            "sender": {"user_id": 10000, "nickname": "bot"}
-        }));
+        let test = connected_test();
         let (raw, domain) = onebot_domain(
             vec![
                 MessageSegment::Reply {
                     message_id: "2".to_string(),
                     text: None,
                     sender_id: Some("10000".to_string()),
-                    images: Vec::new(),
+                    images: vec![FileSource::from_wire(format!(
+                        "base64://{}",
+                        STANDARD.encode(sample_png())
+                    ))],
                 },
                 MessageSegment::text("水平翻转"),
             ],
@@ -4842,12 +4810,6 @@ mod input_tests {
             .await
             .unwrap();
 
-        assert!(
-            test.actions()
-                .iter()
-                .any(|action| action["action"] == "get_message"),
-            "图片操作应优先读取引用消息里的图片"
-        );
         assert_eq!(test.sent_messages().len(), 1);
         assert!(
             mock.requests()
