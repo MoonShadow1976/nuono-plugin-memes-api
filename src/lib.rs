@@ -42,9 +42,9 @@ fn fallback_preview_image() -> Vec<u8> {
 }
 
 const HELP: &str = "表情包制作（meme-generator API）
-用法：<前缀><关键词/快捷指令> [选项] [文字1|文字2]
+用法：<前缀><关键词/快捷指令> [选项] [文字1 文字2]
 前缀由插件设置 command_prefix 决定，默认为空；设置“表情”后可直接发送 表情爱丽丝说 你好。
-关键词和文字之间不强制空格，例如 测试你好 也可以命中 测试。
+关键词和文字之间不强制空格，例如 测试你好 也可以命中 测试；多段文字用空格分隔，| 也可以拆段。
 选项示例：--expression happy、-e happy；也可省略前缀：对称 上、对称 direction top；-- 之后全按文字
 快捷指令可直接使用，例如：爱丽丝说 你好、一直一直、低情商 我饿了 高情商 我也饿了
 图片表情：把图片和指令放在同一条消息里发送；支持 @用户、自己、回复图片（包括机器人自己发出的图）。
@@ -614,7 +614,7 @@ async fn template_detail(
         ));
     }
     let mut detail_body = lines.join("\n");
-    let usage = format!("用法：表情 {} [选项] 文字1|文字2", first_keyword(info));
+    let usage = format!("用法：表情 {} [选项] 文字1 文字2", first_keyword(info));
     let mut preview = None;
     let mut preview_error = None;
     match resolve_backend(state, &context, &config).await {
@@ -1322,17 +1322,19 @@ async fn random_meme(
 
     let mut candidates = Vec::new();
     let mut nicknames = Vec::new();
+    let mut text_count_hint = None;
     for info in infos.iter() {
         let Ok(parsed) = args::parse_for_info(info, raw) else {
             continue;
         };
+        text_count_hint.get_or_insert(parsed.texts.len());
         let mut texts = parsed.texts;
         let avatars = avatars_for_texts(event, &mut texts, &mentions);
         fill_texts_from_mentions(bot, event, info, &mut texts, &mentions, &mut nicknames).await;
         let text_count = if texts.is_empty() && !info.params.default_texts.is_empty() {
             info.params.default_texts.len()
         } else {
-            texts.len().min(info.params.max_texts)
+            texts.len()
         };
         let image_count = (sources.len() + avatars.len()).min(info.params.max_images);
         if text_count >= info.params.min_texts
@@ -1349,7 +1351,7 @@ async fn random_meme(
             format!(
                 "没有符合当前图片/文字数量的表情（图片 {} 张，文字 {} 段）。",
                 sources.len(),
-                split_texts(raw).len()
+                text_count_hint.unwrap_or_else(|| split_texts(raw).len())
             ),
         )
         .await?;
@@ -2555,11 +2557,8 @@ fn avatars_for_texts(
 }
 
 fn split_texts(raw: &str) -> Vec<String> {
-    let raw = raw.trim();
-    if raw.is_empty() {
-        return Vec::new();
-    }
-    raw.split(['|', '｜'])
+    raw.split_whitespace()
+        .flat_map(|token| token.split(['|', '｜']))
         .map(str::trim)
         .filter(|text| !text.is_empty())
         .map(ToOwned::to_owned)
@@ -2567,17 +2566,30 @@ fn split_texts(raw: &str) -> Vec<String> {
 }
 
 fn fit_texts(info: &MemeInfo, texts: Vec<String>) -> std::result::Result<Vec<String>, String> {
-    let mut texts = if texts.is_empty() && !info.params.default_texts.is_empty() {
+    let from_defaults = texts.is_empty() && !info.params.default_texts.is_empty();
+    let mut texts = if from_defaults {
         info.params.default_texts.clone()
     } else {
         texts
     };
     if texts.len() > info.params.max_texts {
-        texts.truncate(info.params.max_texts);
+        // 默认文案由服务端提供，超量时按上限截断；用户自己给多了则明确提示，
+        // 避免空格分隔之后把后面的词悄悄丢掉。
+        if from_defaults {
+            texts.truncate(info.params.max_texts);
+        } else if info.params.max_texts == 0 {
+            return Err(format!("这个表情不需要文字，当前给了 {} 段。", texts.len()));
+        } else {
+            return Err(format!(
+                "这个表情最多 {} 段文字，当前 {} 段。多段文字用空格分隔。",
+                info.params.max_texts,
+                texts.len()
+            ));
+        }
     }
     if texts.len() < info.params.min_texts {
         return Err(format!(
-            "这个表情需要 {} 段文字，当前 {} 段。多段文字用 | 分隔。",
+            "这个表情需要 {} 段文字，当前 {} 段。多段文字用空格分隔。",
             range_text(info.params.min_texts, info.params.max_texts),
             texts.len()
         ));
@@ -2732,7 +2744,7 @@ fn build_commands(state: Arc<MemesState>) -> CommandGroup<Arc<MemesState>> {
         .command_with("随机表情", cmd_random_meme, |c| {
             c.aliases(["随机meme", "随机表情包"])
                 .description("按当前图片和文字数量随机挑选表情")
-                .usage("随机表情 [文字1|文字2]")
+                .usage("随机表情 [文字1 文字2]")
         })
         .command_with("表情更新", cmd_refresh_memes, |c| {
             c.aliases(["刷新表情", "meme更新", "重载表情"])
@@ -4535,16 +4547,14 @@ mod input_tests {
         let mock = start_mock_with(vec![two_text_meme_info()]).await;
         let (_host, plugin, _mounted) = loaded_plugin(&mock.base_url).await;
         let test = connected_test();
-        let (raw, domain) = onebot_domain(
-            vec![MessageSegment::text("表情 双行 鸣 潮")],
-            "表情 双行 鸣 潮",
-        );
+        let (raw, domain) =
+            onebot_domain(vec![MessageSegment::text("表情 双行 鸣")], "表情 双行 鸣");
 
-        let payloads = run_meme_with_args(&test, &plugin, &raw, &domain, "双行 鸣 潮").await;
+        let payloads = run_meme_with_args(&test, &plugin, &raw, &domain, "双行 鸣").await;
         assert_eq!(payloads.len(), 1);
         assert!(
             payloads[0].contains("需要 2 段文字") && payloads[0].contains("当前 1 段"),
-            "空格不分段，缺一段时应提示段数，而不是补昵称: {}",
+            "缺一段时应提示段数，而不是补昵称: {}",
             payloads[0]
         );
         assert!(
@@ -4556,7 +4566,31 @@ mod input_tests {
     }
 
     #[tokio::test]
-    async fn two_text_meme_keeps_user_texts() {
+    async fn space_separates_texts() {
+        let mock = start_mock_with(vec![two_text_meme_info()]).await;
+        let (_host, plugin, _mounted) = loaded_plugin(&mock.base_url).await;
+        let test = connected_test();
+        let (raw, domain) = onebot_domain(
+            vec![MessageSegment::text("表情 双行 鸣 潮")],
+            "表情 双行 鸣 潮",
+        );
+
+        let payloads = run_meme_with_args(&test, &plugin, &raw, &domain, "双行 鸣 潮").await;
+        assert_eq!(payloads.len(), 1);
+        assert!(payloads[0].contains("base64://"), "{}", payloads[0]);
+        let generate = mock
+            .requests()
+            .into_iter()
+            .find(|request| request.path == "/memes/twoline")
+            .expect("generate request");
+        assert_eq!(
+            generate.body.as_ref().unwrap()["texts"],
+            json!(["鸣", "潮"])
+        );
+    }
+
+    #[tokio::test]
+    async fn pipe_still_separates_texts() {
         let mock = start_mock_with(vec![two_text_meme_info()]).await;
         let (_host, plugin, _mounted) = loaded_plugin(&mock.base_url).await;
         let test = connected_test();
@@ -4577,6 +4611,56 @@ mod input_tests {
         assert_eq!(
             generate.body.as_ref().unwrap()["texts"],
             json!(["第一段", "第二段"])
+        );
+    }
+
+    #[tokio::test]
+    async fn too_many_texts_is_reported() {
+        let mock = start_mock_with(vec![two_text_meme_info()]).await;
+        let (_host, plugin, _mounted) = loaded_plugin(&mock.base_url).await;
+        let test = connected_test();
+        let (raw, domain) = onebot_domain(
+            vec![MessageSegment::text("表情 双行 鸣 潮 好")],
+            "表情 双行 鸣 潮 好",
+        );
+
+        let payloads = run_meme_with_args(&test, &plugin, &raw, &domain, "双行 鸣 潮 好").await;
+        assert_eq!(payloads.len(), 1);
+        assert!(
+            payloads[0].contains("最多 2 段文字") && payloads[0].contains("当前 3 段"),
+            "超出上限时应提示，而不是静默截断: {}",
+            payloads[0]
+        );
+        assert!(
+            mock.requests()
+                .iter()
+                .all(|request| request.path != "/memes/twoline"),
+            "文字超量时不应请求生成"
+        );
+    }
+
+    #[tokio::test]
+    async fn spaces_beyond_single_text_are_reported() {
+        let mock = start_mock_with(vec![text_meme_info()]).await;
+        let (_host, plugin, _mounted) = loaded_plugin(&mock.base_url).await;
+        let test = connected_test();
+        let (raw, domain) = onebot_domain(
+            vec![MessageSegment::text("表情 说说 你 好")],
+            "表情 说说 你 好",
+        );
+
+        let payloads = run_meme_with_args(&test, &plugin, &raw, &domain, "说说 你 好").await;
+        assert_eq!(payloads.len(), 1);
+        assert!(
+            payloads[0].contains("最多 1 段文字") && payloads[0].contains("当前 2 段"),
+            "单段表情里按空格会变成多段，应提示而不是只画第一段: {}",
+            payloads[0]
+        );
+        assert!(
+            mock.requests()
+                .iter()
+                .all(|request| request.path != "/memes/say"),
+            "文字超量时不应请求生成"
         );
     }
 
