@@ -138,6 +138,15 @@ pub fn parse_for_info(info: &MemeInfo, raw: &str) -> Result<ParsedMemeArgs, Stri
         index += 1;
     }
 
+    // 空格是分隔符，但只按模板能用的段数切：1 段表情整串保留空格，2 段表情
+    // 只在第一个空格切开，剩下的空格留在最后一段；3 段及以上依此类推。
+    let limit = info.params.max_texts.max(1);
+    let text = texts.join(" ");
+    let texts = if text.is_empty() {
+        Vec::new()
+    } else {
+        text.splitn(limit, ' ').map(ToOwned::to_owned).collect()
+    };
     Ok(ParsedMemeArgs {
         texts,
         options: Value::Object(options),
@@ -602,9 +611,13 @@ mod tests {
     }
 
     #[test]
-    fn splits_texts_on_whitespace() {
+    fn splits_texts_by_template_slots() {
         let parsed = parse_for_info(&info(), "鸣 潮").unwrap();
         assert_eq!(parsed.texts, vec!["鸣", "潮"]);
+
+        // info 的 max_texts 是 3：切两刀，后面的空格留在最后一段。
+        let parsed = parse_for_info(&info(), "甲 乙 丙 丁 戊").unwrap();
+        assert_eq!(parsed.texts, vec!["甲", "乙", "丙 丁 戊"]);
 
         // | 不再有分隔语义，会原样作为文字保留。
         let parsed = parse_for_info(&info(), "鸣|潮").unwrap();
