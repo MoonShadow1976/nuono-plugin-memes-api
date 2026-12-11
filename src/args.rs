@@ -116,9 +116,7 @@ pub fn parse_for_info(info: &MemeInfo, raw: &str) -> Result<ParsedMemeArgs, Stri
     while index < tokens.len() {
         let token = tokens[index];
         if token == "--" {
-            for value in &tokens[index + 1..] {
-                push_text_segments(&mut texts, value);
-            }
+            texts.extend(tokens[index + 1..].iter().map(|value| (*value).to_string()));
             break;
         }
 
@@ -127,7 +125,7 @@ pub fn parse_for_info(info: &MemeInfo, raw: &str) -> Result<ParsedMemeArgs, Stri
                 if is_long {
                     return Err(format!("未知选项 --{flag}"));
                 }
-                push_text_segments(&mut texts, token);
+                texts.push(token.to_string());
                 index += 1;
                 continue;
             };
@@ -135,7 +133,7 @@ pub fn parse_for_info(info: &MemeInfo, raw: &str) -> Result<ParsedMemeArgs, Stri
         } else if let Some((spec, inline)) = find_bare_spec(&specs, token) {
             apply_option(spec, inline, &tokens, &mut index, &mut options)?;
         } else {
-            push_text_segments(&mut texts, token);
+            texts.push(token.to_string());
         }
         index += 1;
     }
@@ -144,16 +142,6 @@ pub fn parse_for_info(info: &MemeInfo, raw: &str) -> Result<ParsedMemeArgs, Stri
         texts,
         options: Value::Object(options),
     })
-}
-
-/// 空格已经分段；单个词里的 `|` / `｜` 继续拆开，兼容旧的写法。
-fn push_text_segments(texts: &mut Vec<String>, token: &str) {
-    for segment in token.split(['|', '｜']) {
-        let segment = segment.trim();
-        if !segment.is_empty() {
-            texts.push(segment.to_owned());
-        }
-    }
 }
 
 fn apply_option(
@@ -572,7 +560,7 @@ mod tests {
 
     #[test]
     fn parses_options_and_text() {
-        let parsed = parse_for_info(&info(), "--expression happy --circle 你好 | 世界").unwrap();
+        let parsed = parse_for_info(&info(), "--expression happy --circle 你好 世界").unwrap();
         assert_eq!(parsed.texts, vec!["你好", "世界"]);
         assert_eq!(parsed.options["expression"], "happy");
         assert_eq!(parsed.options["circle"], true);
@@ -585,7 +573,7 @@ mod tests {
 
     #[test]
     fn parses_bare_options_without_prefix() {
-        let parsed = parse_for_info(&info(), "expression happy circle 你好 | 世界").unwrap();
+        let parsed = parse_for_info(&info(), "expression happy circle 你好 世界").unwrap();
         assert_eq!(parsed.texts, vec!["你好", "世界"]);
         assert_eq!(parsed.options["expression"], "happy");
         assert_eq!(parsed.options["circle"], true);
@@ -618,9 +606,9 @@ mod tests {
         let parsed = parse_for_info(&info(), "鸣 潮").unwrap();
         assert_eq!(parsed.texts, vec!["鸣", "潮"]);
 
-        // 空格分隔后仍然兼容 | 的旧写法，包括词内和单独成词两种。
-        let parsed = parse_for_info(&info(), "鸣|潮 好 | 棒").unwrap();
-        assert_eq!(parsed.texts, vec!["鸣", "潮", "好", "棒"]);
+        // | 不再有分隔语义，会原样作为文字保留。
+        let parsed = parse_for_info(&info(), "鸣|潮").unwrap();
+        assert_eq!(parsed.texts, vec!["鸣|潮"]);
     }
 
     #[test]
@@ -715,7 +703,7 @@ mod tests {
     #[test]
     fn keyword_lookup_still_works() {
         let infos = vec![info()];
-        let resolved = resolve(&infos, "测试 一段|二段").unwrap().unwrap();
+        let resolved = resolve(&infos, "测试 一段 二段").unwrap().unwrap();
         assert_eq!(resolved.texts, vec!["一段", "二段"]);
         assert!(resolved.options.as_object().unwrap().is_empty());
     }

@@ -44,7 +44,7 @@ fn fallback_preview_image() -> Vec<u8> {
 const HELP: &str = "表情包制作（meme-generator API）
 用法：<前缀><关键词/快捷指令> [选项] [文字1 文字2]
 前缀由插件设置 command_prefix 决定，默认为空；设置“表情”后可直接发送 表情爱丽丝说 你好。
-关键词和文字之间不强制空格，例如 测试你好 也可以命中 测试；多段文字用空格分隔，| 也可以拆段。
+关键词和文字之间不强制空格，例如 测试你好 也可以命中 测试；多段文字用空格分隔。
 选项示例：--expression happy、-e happy；也可省略前缀：对称 上、对称 direction top；-- 之后全按文字
 快捷指令可直接使用，例如：爱丽丝说 你好、一直一直、低情商 我饿了 高情商 我也饿了
 图片表情：把图片和指令放在同一条消息里发送；支持 @用户、自己、回复图片（包括机器人自己发出的图）。
@@ -587,7 +587,10 @@ async fn template_detail(
         ),
     ];
     if !info.params.default_texts.is_empty() {
-        lines.push(format!("默认文字：{}", info.params.default_texts.join("|")));
+        lines.push(format!(
+            "默认文字：{}",
+            info.params.default_texts.join("、")
+        ));
     }
     if !info.params.options.is_empty() {
         lines.push("选项（前缀可省略）：".to_string());
@@ -2557,12 +2560,7 @@ fn avatars_for_texts(
 }
 
 fn split_texts(raw: &str) -> Vec<String> {
-    raw.split_whitespace()
-        .flat_map(|token| token.split(['|', '｜']))
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-        .map(ToOwned::to_owned)
-        .collect()
+    raw.split_whitespace().map(ToOwned::to_owned).collect()
 }
 
 fn fit_texts(info: &MemeInfo, texts: Vec<String>) -> std::result::Result<Vec<String>, String> {
@@ -3806,7 +3804,7 @@ mod tests {
         let mock = start_mock().await;
         let (_host, plugin, mounted) = loaded_plugin(&mock.base_url).await;
         let test = TestBot::new().in_group(123);
-        let images = call_make(&test, &plugin, "测试 上句|下句", "测试 上句|下句").await;
+        let images = call_make(&test, &plugin, "测试 上句 下句", "测试 上句 下句").await;
         assert_eq!(images.len(), 1);
         assert!(
             images[0].contains("base64://iVBORw0KGgo"),
@@ -3832,8 +3830,8 @@ mod tests {
         call_make(
             &test,
             &plugin,
-            "测试 --mood happy 上句|下句",
-            "测试 --mood happy 上句|下句",
+            "测试 --mood happy 上句 下句",
+            "测试 --mood happy 上句 下句",
         )
         .await;
 
@@ -3860,8 +3858,8 @@ mod tests {
         call_make(
             &test,
             &plugin,
-            "测试 mood happy 上句|下句",
-            "测试 mood happy 上句|下句",
+            "测试 mood happy 上句 下句",
+            "测试 mood happy 上句 下句",
         )
         .await;
 
@@ -4069,7 +4067,7 @@ mod tests {
 
     #[test]
     fn text_and_query_helpers() {
-        assert_eq!(split_texts(" 上｜ 下 | 第三 "), vec!["上", "下", "第三"]);
+        assert_eq!(split_texts(" 上 下 第三 "), vec!["上", "下", "第三"]);
         assert_eq!(range_text(1, 1), "1");
         assert_eq!(range_text(0, 2), "0~2");
         assert_eq!(count_range(0, 0, "张"), "不需要");
@@ -4590,28 +4588,24 @@ mod input_tests {
     }
 
     #[tokio::test]
-    async fn pipe_still_separates_texts() {
-        let mock = start_mock_with(vec![two_text_meme_info()]).await;
+    async fn pipe_is_literal_text() {
+        let mock = start_mock_with(vec![text_meme_info()]).await;
         let (_host, plugin, _mounted) = loaded_plugin(&mock.base_url).await;
         let test = connected_test();
         let (raw, domain) = onebot_domain(
-            vec![MessageSegment::text("表情 双行 第一段|第二段")],
-            "表情 双行 第一段|第二段",
+            vec![MessageSegment::text("表情 说说 你|好")],
+            "表情 说说 你|好",
         );
 
-        let payloads =
-            run_meme_with_args(&test, &plugin, &raw, &domain, "双行 第一段|第二段").await;
+        let payloads = run_meme_with_args(&test, &plugin, &raw, &domain, "说说 你|好").await;
         assert_eq!(payloads.len(), 1);
         assert!(payloads[0].contains("base64://"), "{}", payloads[0]);
         let generate = mock
             .requests()
             .into_iter()
-            .find(|request| request.path == "/memes/twoline")
+            .find(|request| request.path == "/memes/say")
             .expect("generate request");
-        assert_eq!(
-            generate.body.as_ref().unwrap()["texts"],
-            json!(["第一段", "第二段"])
-        );
+        assert_eq!(generate.body.as_ref().unwrap()["texts"], json!(["你|好"]));
     }
 
     #[tokio::test]
