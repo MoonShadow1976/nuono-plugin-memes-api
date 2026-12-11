@@ -48,7 +48,7 @@ const HELP: &str = "表情包制作（meme-generator API）
 选项示例：--expression happy、-e happy；也可省略前缀：对称 上、对称 direction top；-- 之后全按文字
 快捷指令可直接使用，例如：爱丽丝说 你好、一直一直、低情商 我饿了 高情商 我也饿了
 图片表情：把图片和指令放在同一条消息里发送；支持 @用户、自己、回复图片（包括机器人自己发出的图）。
-图片不足时自动用发送者头像补位；文字不足时先用模板默认文字，必填文字仍缺时用被 @ 用户或命令发起人的昵称兜底。
+图片不足时自动用发送者头像补位；完全没有文字时优先用模板默认文字，没有默认文字才用被 @ 用户或命令发起人的昵称兜底；只给了一部分文字会提示还差几段。
 消息里的 [图片]、[回复]、[at ID] 等 [ ] 包裹体不会当作文字传入；[at ID] 和真实 @ 一样会读取头像。回复直接发送，不引用用户触发消息；QQ 官方保留被动回复上下文。
 后端：api_type 支持 auto / py / rs；Python 与 Rust 版 meme-generator 均可，图片操作仅 Rust 版支持。
 发送「表情列表」绘制全部表情总览；「表情帮助」绘制本帮助图；「表情搜索 <词>」查找；「表情详情 <关键词>」查看选项和快捷指令；「表情更新」刷新服务端列表。
@@ -122,7 +122,7 @@ const RESERVED_COMMANDS: &[&str] = &[
 ];
 
 const PLUGIN_ID: &str = "nuono-plugin-memes-api";
-const PLUGIN_VERSION: &str = "1.6.9";
+const PLUGIN_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 struct MemesState {
     context: PluginContext,
@@ -2466,8 +2466,12 @@ fn mention_identities(event: &Event<'_>, raw_text: &str) -> Vec<IdentityRef> {
 /// 表情必填文字不足时的兜底：先取被 @ 用户的昵称，再退回命令发起人的昵称。
 ///
 /// 文本里的消息段占位（如 `[at 1111]`）已经被剔除，所以「鸡[at 1111]」只剩
-/// 「鸡」；当表情确实需要文字而用户没给时，用昵称补齐，避免把数字 ID 画进表情。
+/// 「鸡」；当表情完全没给文字时，用昵称补齐，避免把数字 ID 画进表情。
 /// 有默认文案且完全没有文字时仍走模板默认值，保持原有行为。
+///
+/// 只补「一段都没给」的情况：用户已经写了部分文字时，缺几段交给 `fit_texts`
+/// 明确提示。否则像 batitle 这种两段并排的模板，昵称会被当成第二段直接粘在
+/// 用户文字后面（例如「测试」+ 发起人昵称），看起来像是把昵称画进了表情。
 async fn fill_texts_from_mentions(
     bot: &Bot,
     event: &Event<'_>,
@@ -2479,7 +2483,10 @@ async fn fill_texts_from_mentions(
     if texts.len() >= info.params.min_texts {
         return;
     }
-    if texts.is_empty() && info.params.default_texts.len() >= info.params.min_texts {
+    if !texts.is_empty() {
+        return;
+    }
+    if info.params.default_texts.len() >= info.params.min_texts {
         return;
     }
     let mut names: Vec<String> = Vec::new();
@@ -4505,6 +4512,72 @@ mod input_tests {
             .find(|request| request.path == "/memes/say")
             .expect("generate request");
         assert_eq!(generate.body.as_ref().unwrap()["texts"], json!(["发起人"]));
+    }
+
+    fn two_text_meme_info() -> Value {
+        json!({
+            "key": "twoline",
+            "params": {
+                "min_images": 0,
+                "max_images": 0,
+                "min_texts": 2,
+                "max_texts": 2,
+                "default_texts": ["Blue", "Archive"],
+                "options": []
+            },
+            "keywords": ["双行"],
+            "tags": []
+        })
+    }
+
+    #[tokio::test]
+    async fn partial_text_is_not_padded_with_nickname() {
+        let mock = start_mock_with(vec![two_text_meme_info()]).await;
+        let (_host, plugin, _mounted) = loaded_plugin(&mock.base_url).await;
+        let test = connected_test();
+        let (raw, domain) = onebot_domain(
+            vec![MessageSegment::text("表情 双行 鸣 潮")],
+            "表情 双行 鸣 潮",
+        );
+
+        let payloads = run_meme_with_args(&test, &plugin, &raw, &domain, "双行 鸣 潮").await;
+        assert_eq!(payloads.len(), 1);
+        assert!(
+            payloads[0].contains("需要 2 段文字") && payloads[0].contains("当前 1 段"),
+            "空格不分段，缺一段时应提示段数，而不是补昵称: {}",
+            payloads[0]
+        );
+        assert!(
+            mock.requests()
+                .iter()
+                .all(|request| request.path != "/memes/twoline"),
+            "缺文字时不应请求生成"
+        );
+    }
+
+    #[tokio::test]
+    async fn two_text_meme_keeps_user_texts() {
+        let mock = start_mock_with(vec![two_text_meme_info()]).await;
+        let (_host, plugin, _mounted) = loaded_plugin(&mock.base_url).await;
+        let test = connected_test();
+        let (raw, domain) = onebot_domain(
+            vec![MessageSegment::text("表情 双行 第一段|第二段")],
+            "表情 双行 第一段|第二段",
+        );
+
+        let payloads =
+            run_meme_with_args(&test, &plugin, &raw, &domain, "双行 第一段|第二段").await;
+        assert_eq!(payloads.len(), 1);
+        assert!(payloads[0].contains("base64://"), "{}", payloads[0]);
+        let generate = mock
+            .requests()
+            .into_iter()
+            .find(|request| request.path == "/memes/twoline")
+            .expect("generate request");
+        assert_eq!(
+            generate.body.as_ref().unwrap()["texts"],
+            json!(["第一段", "第二段"])
+        );
     }
 
     #[test]
